@@ -2,8 +2,33 @@
 
 import argparse
 import sys
+from typing import List
+from pyadmd.modes.subspace import validate_diversity
 
 from pyadmd.console import ConsoleConfig
+
+
+def _parse_mode_list(raw: str, flag: str) -> List[int]:
+    """
+    Parse a comma-separated list of normal mode numbers.
+
+    Args:
+        raw (str): Comma-separated mode numbers, e.g. ``"7,8,9"``.
+        flag (str): Name of the originating CLI flag, used in error messages.
+
+    Returns:
+        list[int]: Mode numbers in the order given.
+
+    Raises:
+        ValueError: If any token is not an integer or the list is empty.
+    """
+    try:
+        modes = [int(tok.strip()) for tok in raw.split(',') if tok.strip()]
+    except ValueError:
+        raise ValueError(f"{flag} must be a comma-separated list of integers (got '{raw}').")
+    if not modes:
+        raise ValueError(f"{flag} must contain at least one mode number.")
+    return modes
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -69,66 +94,22 @@ def parse_arguments() -> argparse.Namespace:
                              help="CHARMM normal mode file (required when type is CHARMM)")
     run_optional.add_argument('-nm', '--modes', action="store", type=str, default="7,8,9", metavar='MODES',
                              help="Normal modes to excite separated by commas (default: 7,8,9)")
-    run_optional.add_argument(
-        '--recalc-method',
-        type=str,
-        choices=['random', 'harmonized'],
-        default='random',
-        metavar='METHOD',
-        help=(
-            'Adaptive ENM recalculation method: '
-            '"random" uses the original aMDeNM random mode recombination; '
-            '"harmonized" preserves collective continuity by subspace '
-            'harmonisation and Q transport (default: random).'
-        )
-    )
-    run_optional.add_argument(
-        '--subspace-search-modes',
-        type=str,
-        default=None,
-        metavar='MODES',
-        help=(
-            'Comma-separated ENM modes defining the larger search subspace M '
-            'for the harmonized recalculation method, e.g. 7,8,9,10,11,12. '
-            'Default: same modes as -nm.'
-        )
-    )
-    run_optional.add_argument(
-        '--subspace-alpha',
-        type=float,
-        default=1.0,
-        metavar='ALPHA',
-        help=(
-            'Mixing factor for Q transport in the harmonized recalculation method: '
-            'Q_new = (1-alpha)*Q_old + alpha*Q_transport '
-            '(default: 1.0).'
-        )
-    )
     run_optional.add_argument('-ek', '--energy', action="store", type=float, default=2, metavar='KCAL/MOL',
                              help="Excitation energy (default: 2 kcal/mol)")
     run_optional.add_argument('-t', '--time', action="store", type=int, default=250, metavar='PS',
                              help="Total simulation time (default: 250 ps)")
-    run_optional.add_argument('-sel', '--selection', action="store", type=str, default="protein",
-                             help="Atom selection to apply the energy injection (default: protein)")
+    run_optional.add_argument('-sel', '--selection', action="store", type=str, default="protein or nucleic",
+                             help="Atom selection to apply the energy injection (default: protein or nucleic)")
     run_optional.add_argument('-rep', '--replicas', action="store", type=int, default=10, metavar='N',
                              help="Number of aMDeNM replicas to run (default: 10)")
     run_optional.add_argument('-seed', '--seed', action="store", type=int, default=42,
                              help="Random seed for the uniform mode-combination generation (default: 42)")
-    run_optional.add_argument(
-        '--cycle-steps', type=int, default=100, metavar='N',
-        help='MD steps per adaptive excitation/control cycle '
-             '(default: 100; with 2 fs timestep: 100 = 0.2 ps, 50 = 0.1 ps)'
-    )
-    run_optional.add_argument(
-        '--nh-frequency', type=float, default=1.0, metavar='PS^-1',
-        help='Nose-Hoover coupling frequency in inverse picoseconds '
-             '(default: 1.0 ps^-1)'
-    )         
-    run_optional.add_argument(
-        '--reuse-vectors', action='store_true',
-        help='Reuse existing rep-struct-list/repN_vector.vec files instead of '
-             'generating new mode combinations'
-    )
+    run_optional.add_argument('--cycle-steps', action="store", type=int, default=50, metavar='N',
+                             help="MD steps per adaptive/constant excitation cycle "
+                                  "(default: 50; with a 2 fs timestep, 50 = 0.1 ps). "
+                                  "Ignored with --no-correc (fixed at 1000 steps = 2 ps)")
+    run_optional.add_argument('--nh-frequency', action="store", type=float, default=1.0, metavar='PS⁻¹',
+                             help="Nose-Hoover thermostat coupling frequency in ps⁻¹ (default: 1.0)")
 
     # Flags for run
     run_flags = opt_run.add_argument_group('Flags')
@@ -141,7 +122,35 @@ def parse_arguments() -> argparse.Namespace:
     run_flags.add_argument('--full-ener', action='store_true',
                           help='Write per-term energy decomposition (BOND, ANGLE, DIHED, etc.) '
                                'to rep{N}_ener_decomp.log each cycle')
+    run_flags.add_argument('--rtb', action='store_true',
+                          help='Use RTB reduction for ENM diagonalization. '
+                               'Also applies to any --recalc ENM recomputation mid-run.')
 
+    # Adaptive ENM recalculation options (only meaningful with -r/--recalc)
+    run_recalc = opt_run.add_argument_group('ENM recalculation options (require -r/--recalc)')
+    run_recalc.add_argument('--recalc-method', action="store", type=str.lower,
+                            default="random", choices=["random", "harmonized"], metavar='METHOD',
+                            help="Excitation direction update after ENM recalculation: "
+                                 "'random' draws a new random mode combination (default); "
+                                 "'harmonized' tracks the active subspace inside a larger "
+                                 "search subspace and transports the corrected direction Q "
+                                 "(SVD of the subspace overlap, Procrustes harmonization)")
+    run_recalc.add_argument('--subspace-search-modes', action="store", type=str, default=None, metavar='MODES',
+                            help="Comma-separated ENM modes defining the larger search "
+                                 "subspace M for --recalc-method harmonized; must contain "
+                                 "every mode given in -nm (default: same modes as -nm)")
+    run_recalc.add_argument('--subspace-alpha', action="store", type=float, default=1.0, metavar='ALPHA',
+                            help="Mixing factor for --recalc-method harmonized, in [0, 1]: "
+                                 "Q_final = norm[(1-alpha)*Q_corr + alpha*Q_harm] "
+                                 "(default: 1.0)")
+
+
+    run_recalc.add_argument('--subspace-beta', type=float, default=0.0, metavar='BETA',
+                            help="Weight of the transverse mixture; 0 disables it (default). "
+                                 "Requires finite beta >= 0 and the whole ENM selection; beta may exceed alpha.")
+    run_recalc.add_argument("--subspace-beta-count", type=int, default=3, metavar="COUNT",
+                            help="Number of supplementary directions (default: 3; ignored if beta is 0). "
+                                 "Search reservoir must contain at least active count + COUNT modes.")
 
     #####################
     # RESTART subparser #
@@ -248,6 +257,8 @@ def parse_arguments() -> argparse.Namespace:
                               help='Skip DCCM (dynamic cross-correlation matrix) calculation')
     analyze_skip.add_argument('--no-lmi', action='store_true',
                               help='Skip LMI (Linear Mutual Information) calculation')
+    analyze_skip.add_argument('--no-modeproj', action='store_true',
+                              help='Skip mode-projection analysis')
 
 
     #################
@@ -275,8 +286,8 @@ def parse_arguments() -> argparse.Namespace:
         choices=["CA", "HEAVY"],
         help='Model type: CA (Cα-only) or HEAVY (heavy atoms) (default: CA)')
     enm_optional.add_argument(
-        '-sel', '--selection', action="store", type=str, default="protein",
-        help='Atom selection to build the ENM (default: "protein")')
+        '-sel', '--selection', action="store", type=str, default="protein or nucleic",
+        help='Atom selection to build the ENM (default: "protein or nucleic")')
     enm_optional.add_argument(
         '-c', '--cutoff', type=float, default=None, metavar='Å',
         help='Interaction cutoff distance in Å '
@@ -298,6 +309,10 @@ def parse_arguments() -> argparse.Namespace:
              'Accepts comma-separated integers and inclusive ranges '
              '(start:end), e.g. "26,41" "7:10" "42,44:50". Requires '
              '-o/--output pointing to an existing output directory. ')
+    enm_optional.add_argument(
+        '--rtb', action='store_true',
+        help='Use RTB reduction for ENM diagonalization. '
+            'Also applies to any --recalc ENM recomputation mid-run.')
 
     # Optional skip flags for ENM
     enm_flags = opt_enm.add_argument_group('Skip flags (disable individual outputs)')
@@ -348,6 +363,56 @@ def parse_arguments() -> argparse.Namespace:
     if hasattr(args, 'option') and args.option == 'run':
         if args.model == 'CHARMM' and args.recalc:
             opt_run.error("ENM recalculation is not compatible with CHARMM normal modes")
+
+    if hasattr(args, 'option') and args.option == 'run':
+        if args.model == 'CHARMM' and args.rtb:
+            opt_run.error("RTB (--rtb) is not compatible with -m CHARMM; RTB operates on the "
+                          "ENM Hessian, not on precomputed CHARMM modes.")
+
+    # Validate numeric run parameters
+    if hasattr(args, 'option') and args.option == 'run':
+        if args.cycle_steps < 1:
+            opt_run.error("--cycle-steps must be a positive integer")
+        if args.nh_frequency <= 0.0:
+            opt_run.error("--nh-frequency must be positive")
+
+    # Validate ENM recalculation options (fail fast, before any simulation starts)
+    if hasattr(args, 'option') and args.option == 'run':
+        if args.subspace_beta_count < 1:
+            opt_run.error("--subspace-beta-count must be a positive integer")
+        if args.subspace_beta != 0 and args.model == 'CHARMM':
+            opt_run.error("--subspace-beta requires an ENM model (CA or HEAVY)")
+        if args.subspace_beta != 0 and args.recalc_method != 'harmonized':
+            opt_run.error("--subspace-beta requires --recalc-method harmonized")
+        if args.recalc_method == 'harmonized':
+            if not args.recalc:
+                opt_run.error("--recalc-method harmonized requires -r/--recalc")
+            if not 0.0 <= args.subspace_alpha <= 1.0:
+                opt_run.error("--subspace-alpha must be between 0 and 1")
+            try:
+                active = _parse_mode_list(args.modes, "-nm/--modes")
+                search = (_parse_mode_list(args.subspace_search_modes, "--subspace-search-modes")
+                          if args.subspace_search_modes is not None else list(active))
+            except ValueError as exc:
+                opt_run.error(str(exc))
+            if len(set(search)) != len(search):
+                opt_run.error("--subspace-search-modes contains duplicate mode numbers")
+            if len(search) < len(active):
+                opt_run.error(f"the search subspace must satisfy M >= m "
+                              f"(got M={len(search)}, m={len(active)})")
+            missing = [n for n in active if n not in search]
+            if missing:
+                opt_run.error(f"every mode given in -nm must be contained in "
+                              f"--subspace-search-modes; missing: {missing}")
+            try:
+                validate_diversity(args.subspace_alpha, args.subspace_beta, active, search,
+                                   args.subspace_beta_count)
+            except ValueError as exc:
+                opt_run.error(str(exc))
+        else:
+            if args.subspace_search_modes is not None or args.subspace_alpha != 1.0:
+                opt_run.error("--subspace-search-modes and --subspace-alpha require "
+                              "--recalc-method harmonized")
 
     # Validate input-engine-specific file requirements
     if hasattr(args, 'option') and args.option == 'run':

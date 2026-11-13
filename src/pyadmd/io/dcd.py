@@ -6,9 +6,6 @@ import os
 import struct
 
 
-DCD_CYCLES_PER_FRAME = 5
-
-
 def _count_dcd_frames(dcd_path: str) -> int:
     """
     Return the number of frames stored in a DCD file by reading its binary
@@ -32,9 +29,7 @@ def _count_dcd_frames(dcd_path: str) -> int:
             if magic not in (b'CORD', b'VELD'):
                 return 0
             n_frames = struct.unpack('<i', fh.read(4))[0]
-
         return max(0, n_frames)
-
     except Exception:
         return 0
 
@@ -43,18 +38,11 @@ def find_last_completed_cycle(rep_dir: str) -> int:
     """
     Find the last completed cycle in a replica directory.
 
-    In the OpenMM backend no per-cycle step_N.coor files are written.
-
-    The authoritative record is the 'cycle' field inside
-    correction_state.json, which is updated every 10 cycles by
-    _save_correction_state().
-
-    If correction_state.json is absent, for example after a very early crash,
-    the DCD trajectory frame count is used as a fallback.
-
-    The production trajectory is written once every 5 aMDeNM cycles, so:
-
-        completed_cycles = number_of_DCD_frames * 5
+    In the OpenMM backend no per-cycle step_N.coor files are written; instead
+    the authoritative record is the 'cycle' field inside correction_state.json,
+    which is updated every 10 cycles by _save_correction_state().  If that file
+    is absent (very early crash), the DCD trajectory frame count is used as a
+    rough lower bound.
 
     Args:
         rep_dir (str): Path to replica directory to scan.
@@ -62,40 +50,24 @@ def find_last_completed_cycle(rep_dir: str) -> int:
     Returns:
         int: Highest completed cycle number, or 0 if none can be determined.
     """
-
-    # Primary source:
-    # correction_state.json written by _save_correction_state every 10 cycles
+    # Primary: correction_state.json written by _save_correction_state every 10 cycles
     cs_path = os.path.join(rep_dir, "correction_state.json")
-
     if os.path.exists(cs_path):
         try:
             with open(cs_path) as fh:
                 cs = json.load(fh)
-
-            cycle = int(cs.get("cycle", 0))
-
+            cycle = int(cs.get('cycle', 0))
             if cycle > 0:
                 return cycle
-
         except Exception:
             pass
 
-    # Secondary source:
-    # estimate completed cycles from DCD frame count.
-    #
-    # DCDReporter period:
-    #     5 * n_steps
-    #
-    # Therefore:
-    #     1 DCD frame = 5 aMDeNM cycles
+    # Secondary: count DCD frames by reading the binary header directly.
     dcd_files = glob.glob(f"{rep_dir}/rep*.dcd")
-
     if dcd_files:
         dcd_files.sort(key=os.path.getmtime, reverse=True)
-
         n_frames = _count_dcd_frames(dcd_files[0])
-
         if n_frames > 0:
-            return DCD_CYCLES_PER_FRAME * n_frames
+            return n_frames   # 1 DCD frame per cycle (DCDReporter period = n_steps steps)
 
     return 0

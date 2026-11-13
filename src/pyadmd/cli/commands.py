@@ -8,6 +8,7 @@ import traceback
 from typing import Any
 
 import numpy as np
+from openmm import unit
 
 from pyadmd.console import ConsoleConfig
 from pyadmd.io.dcd import find_last_completed_cycle
@@ -22,6 +23,7 @@ from pyadmd.io.state import (
 )
 from pyadmd.enm.calculator import ENMCalculator
 from pyadmd.enm.analysis import ENMAnalyzer
+from pyadmd.enm.rtb import build_blocks, project_and_diagonalize
 from pyadmd.modes.exciter import ModeExciter
 from pyadmd.simulation.runner import SimulationRunner
 from pyadmd.fel.calculator import FreeEnergyCalculator, export_cluster
@@ -147,6 +149,7 @@ def cmd_run(args: Any, console: ConsoleConfig, cwd: str, input_dir: str,
     energy   = args.energy
     sim_time = args.time
     replicas = args.replicas
+    use_rtb  = getattr(args, 'rtb', False)
 
     # Derive base_name for ENM output directory naming.
     # NAMD: coorfile prefix; OPENMM: rstfile prefix.
@@ -157,26 +160,28 @@ def cmd_run(args: Any, console: ConsoleConfig, cwd: str, input_dir: str,
 
     # Store in args for SimulationRunner access
     if args.no_correc:
-        n_steps = 1000  # Standard MDeNM: 2.0 ps/cycle at 2 fs/step
+        n_steps = 1000  # Standard MDeNM: 1000 MD steps per cycle (2 fs/step → 2.0 ps/cycle)
     else:
-        n_steps = args.cycle_steps  # Adaptive/fixed MDeNM
-
+        n_steps = args.cycle_steps  # Adaptive/constant MDeNM (--cycle-steps, default 50 → 0.1 ps/cycle)
     args.n_steps = n_steps
     end_loop = int(sim_time / (n_steps * 0.002))
 
+    # Request enough columns for the initial active-mode files. Preserve the
+    # historical solver request when all labels already fit in its default.
+    enm_options = {"max_modes": max(nm_parsed) + 1} if max(nm_parsed) >= 50 else {}
     # Compute / write normal mode vectors
     if nm_type == "ca":
         print(f"\n{console.PGM_NAM}{console.HGH}Computing {console.EXT}Cα ENM"
               f"{console.STD}{console.HGH} and writing normal mode vectors "
               f"{console.EXT}{modes}{console.STD}.")
         enm_calculator.compute_enm(init_pos_ang, base_name, nm_type,
-                                   nm_parsed, input_dir, psffile)
+                                   nm_parsed, input_dir, psffile, rtb=use_rtb, **enm_options)
     elif nm_type == "heavy":
         print(f"\n{console.PGM_NAM}{console.HGH}Computing {console.EXT}Heavy atoms ENM"
               f"{console.STD}{console.HGH} and writing normal mode vectors "
               f"{console.EXT}{modes}{console.STD}.")
         enm_calculator.compute_enm(init_pos_ang, base_name, nm_type,
-                                   nm_parsed, input_dir, psffile)
+                                   nm_parsed, input_dir, psffile, rtb=use_rtb, **enm_options)
     elif nm_type == "charmm":
         print(f"\n{console.PGM_NAM}Writing {console.EXT}CHARMM{console.STD} "
               f"normal mode vectors {console.EXT}{modes}{console.STD}.")
@@ -185,40 +190,15 @@ def cmd_run(args: Any, console: ConsoleConfig, cwd: str, input_dir: str,
     # Extract NAMD topology and parameters files
     unzip_file(f"{input_dir}/charmm_toppar.zip", input_dir)
 
-    # Generate or reuse mode combinations
-    if getattr(args, 'reuse_vectors', False):
-        factors = None
-
-        for rep in range(1, replicas + 1):
-            vec_file = os.path.join(
-                cwd, "rep-struct-list", f"rep{rep}_vector.vec"
-            )
-            if not os.path.exists(vec_file):
-                raise FileNotFoundError(
-                    f"--reuse-vectors requested but vector file is missing: "
-                    f"{vec_file}"
-                )
-
-        print(
-            f"\n{console.PGM_NAM}Reusing existing excitation vector file(s) "
-            f"from {console.EXT}{cwd}/rep-struct-list{console.STD}."
-        )
-
-    else:
-        print(
-            f"\n{console.PGM_NAM}Generating {console.EXT}{replicas}{console.STD} uniformly "
-            f"distributed combinations of modes {console.EXT}{modes}{console.STD} "
-            f"(seed={console.EXT}{args.seed}{console.STD})."
-        )
-
-        factors = mode_exciter.generate_factors(
-            replicas, len(nm_parsed), cwd, nm_parsed, nm_type,
-            base_name, sys_coor, seed=args.seed,
-        )
-
-        mode_exciter.combine_modes(
-            replicas, factors, cwd, sys_coor
-        )
+    # Generate mode combinations
+    print(f"\n{console.PGM_NAM}Generating {console.EXT}{replicas}{console.STD} uniformly "
+          f"distributed combinations of modes {console.EXT}{modes}{console.STD} "
+          f"(seed={console.EXT}{args.seed}{console.STD}).")
+    factors = mode_exciter.generate_factors(
+        replicas, len(nm_parsed), cwd, nm_parsed, nm_type, base_name, sys_coor,
+        seed=args.seed,
+    )
+    mode_exciter.combine_modes(replicas, factors, cwd, sys_coor)
 
     # Save parameters for potential restart/append
     param_storage.save_parameters(args, factors, nm_parsed, end_loop, cwd)
@@ -544,6 +524,7 @@ def cmd_analyze(args: Any, console: ConsoleConfig) -> None:
         no_dssp=args.no_dssp,
         no_dccm=args.no_dccm,
         no_lmi=args.no_lmi,
+        no_modeproj=args.no_modeproj,
         source=args.source,
     )
     if args.source == 'fel':
@@ -619,14 +600,20 @@ def cmd_enm(args: Any, console: ConsoleConfig, enm_calculator: ENMCalculator) ->
 
       - ``-w/--write-modes`` set: re-derive vector/trajectory files from a
         previously completed run's saved arrays, without recomputing the
-        ENM (``ENMAnalyzer.write_modes_from_files``).
+        ENM (``ENMAnalyzer.write_modes_from_files``). ``--rtb`` has no
+        effect on this path (no diagonalization is performed here) and a
+        warning is printed if both are given.
       - Otherwise: run a full ENM computation from ``-i/--input``, save
         the filtered mode/frequency arrays plus the reduced structure
         PDB (both written by ``ENMCalculator.create_system``/
         ``compute_normal_modes``), then delegate to the same
         ``write_modes_from_files`` path used by ``-w`` for the actual
         vector/trajectory writing -- so the two paths always agree on
-        file format, and the logic is written once.
+        file format, and the logic is written once. When ``--rtb`` is
+        set, diagonalization is routed through the RTB block-projection
+        reduction (``pyadmd.enm.rtb``) instead of direct diagonalization
+        of the full Hessian, mirroring ``ENMCalculator.compute_enm``'s
+        own ``rtb`` branch.
 
     Args:
         args: Parsed CLI arguments for the ``enm`` subcommand.
@@ -638,6 +625,9 @@ def cmd_enm(args: Any, console: ConsoleConfig, enm_calculator: ENMCalculator) ->
 
     # -w / --write-modes: post-hoc path, no recomputation needed
     if args.write_modes is not None:
+        if getattr(args, 'rtb', False):
+            print(f"{console.PGM_WRN}--rtb has no effect with -w/--write-modes "
+                  "(no diagonalization is performed on this path); ignoring.")
         print(f"{console.PGM_NAM}{console.TLE}Write ENM modes from a previous run{console.STD}\n")
         try:
             mode_numbers = analyzer.parse_mode_string(args.write_modes)
@@ -665,6 +655,11 @@ def cmd_enm(args: Any, console: ConsoleConfig, enm_calculator: ENMCalculator) ->
     output_prefix = os.path.join(output_folder, base_name)
     model_type    = args.model.lower()
     prefix        = "ca" if model_type == "ca" else "heavy"
+    use_rtb       = getattr(args, 'rtb', False)
+
+    if use_rtb:
+        print(f"{console.PGM_NAM}RTB (Rotations-Translations of Blocks) "
+              f"{console.EXT}enabled{console.STD} (1 residue per block).")
 
     # System build + Hessian + diagonalization
     try:
@@ -678,9 +673,29 @@ def cmd_enm(args: Any, console: ConsoleConfig, enm_calculator: ENMCalculator) ->
         )
         hessian    = enm_calculator.hessian_enm(system, positions)
         mw_hessian = enm_calculator.mass_weight_hessian(hessian, system)
-        frequencies, modes, eigenvalues = enm_calculator.compute_normal_modes(
-            mw_hessian, n_modes=args.max_modes, use_gpu=not args.no_gpu,
-        )
+
+        if use_rtb:
+            positions_nm = np.array(
+                [[p.x, p.y, p.z] for p in positions.value_in_unit(unit.nanometer)],
+                dtype=np.float64
+            )
+            n_particles = system.getNumParticles()
+            rtb_masses = np.array(
+                [system.getParticleMass(i).value_in_unit(unit.dalton)
+                 for i in range(n_particles)]
+            )
+            rtb_masses[rtb_masses == 0] = 1.0
+
+            blocks = build_blocks(topology)
+            frequencies, modes, eigenvalues = project_and_diagonalize(
+                mw_hessian, positions_nm, rtb_masses, blocks,
+                diagonalize_fn=enm_calculator.compute_normal_modes,
+                n_modes=args.max_modes, use_gpu=not args.no_gpu, console=console,
+            )
+        else:
+            frequencies, modes, eigenvalues = enm_calculator.compute_normal_modes(
+                mw_hessian, n_modes=args.max_modes, use_gpu=not args.no_gpu,
+            )
     except Exception as exc:
         print(f"{console.PGM_ERR}ENM computation failed: {console.ERR}{exc}{console.STD}")
         traceback.print_exc()

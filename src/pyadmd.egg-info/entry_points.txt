@@ -1,2 +1,0 @@
-[console_scripts]
-pyadmd = pyadmd.cli.main:main

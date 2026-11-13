@@ -1,6 +1,7 @@
 """Orchestrates running, restarting, and appending aMDeNM replica simulations."""
 
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -20,7 +21,8 @@ from pyadmd.io.openmm_restart import OpenMMRestartReader
 from pyadmd.io.state import SystemState, make_reference_universe
 from pyadmd.enm.calculator import ENMCalculator
 from pyadmd.modes.exciter import ModeExciter
-from pyadmd.modes.subspace import harmonize_and_transport
+from pyadmd.modes.subspace import harmonize_and_transport, kabsch_rotation
+from pyadmd.modes.subspace import harmonize_with_diversity, validate_diversity
 from pyadmd.simulation.engine import OpenMMSimulationEngine
 from pyadmd.simulation.system_builder import OpenMMSystemBuilder
 
@@ -50,6 +52,10 @@ class SimulationRunner:
         energy (float): Excitation energy value.
         mode_exciter (ModeExciter): Mode exciter instance.
     """
+
+    # Representative nucleic acid beads of the Cα-model SBP representation
+    # (see ``ENMCalculator._create_ca_system``).
+    _SBP_BEAD_NAMES: Tuple[str, ...] = ("P", "C1'", "C2")
 
     def __init__(self, console: ConsoleConfig, args: 'Any', cwd: str, input_dir: str,
                  psffile: str, pdbfile: str, coorfile: Optional[str], velfile: Optional[str],
@@ -97,8 +103,17 @@ class SimulationRunner:
         # OpenMM platform preferences (used per-replica in run_simulation)
         self._platform    = platform
         self._n_threads   = n_threads
-        self._temperature = 300.0   # Kelvin
-        self._nh_frequency = getattr(args, 'nh_frequency', 1.0) # ps^-1, Nose-Hoover coupling frequency
+        beta = float(getattr(args, 'subspace_beta', 0.0))
+        active = [int(x.strip()) for x in args.modes.split(',') if x.strip()]
+        search = self._get_subspace_search_modes(active)
+        validate_diversity(float(getattr(args, 'subspace_alpha', 1.0)), beta, active, search,
+                           self._beta_count())
+        if beta and not self._is_harmonized():
+            raise ValueError("--subspace-beta requires -r --recalc-method harmonized")
+        if beta and args.model.upper() not in ('CA', 'HEAVY'):
+            raise ValueError("--subspace-beta requires an ENM model (CA or HEAVY)")
+        self._temperature = 303.15   # Kelvin
+        self._nh_frequency = float(getattr(args, 'nh_frequency', 1.0))   # ps^-1, Nose-Hoover coupling
 
         # Consume the pre-built SystemState (already rotated to canonical form)
         self._init_state = init_state
@@ -198,6 +213,8 @@ class SimulationRunner:
         self._cntrl_vec_history:    List[np.ndarray] = []
         self._exc_vel_akma_history: List[np.ndarray] = []
 
+        self._enm_reservoir_modes = None
+
         # Energy correction thresholds
         self.top    = energy * 1.25
         self.bottom = energy * 0.75
@@ -205,10 +222,199 @@ class SimulationRunner:
         # Adaptive correction parameters
         self.globfreq = self.cos_alpha = self.qrms_correc = 0.5
 
-        # ENM subspace tracking (used only with --recalc).  These arrays live
-        # only on the atom subset defining the ENM, typically protein C-alpha.
-        self._enm_basis_modes: Optional[np.ndarray] = None
-        self._enm_basis_ref_pos_nm: Optional[np.ndarray] = None
+        # ENM subspace tracking (only used with --recalc --recalc-method harmonized).
+        # Both arrays live on the excitation atom subset (see ``_enm_selection_atoms``).
+        self._enm_basis_modes:      Optional[np.ndarray] = None  # active subspace U_m, (m, n_sel, 3)
+        self._enm_basis_ref_pos_nm: Optional[np.ndarray] = None  # positions the basis refers to, (N, 3) nm
+
+    # ------------------------------------------------------------------ #
+    # Selection and mode-basis helpers                                    #
+    # ------------------------------------------------------------------ #
+
+    def _diversity_enabled(self) -> bool:
+        return float(getattr(self.args, 'subspace_beta', 0.0)) > 0
+
+    def _beta_count(self) -> int:
+        return getattr(self.args, "subspace_beta_count", 3)
+
+    @staticmethod
+    def _state_digest(path):
+        with open(path, 'rb') as stream:
+            return hashlib.sha256(stream.read()).hexdigest()
+
+    def _save_cycle_state(self, loop, cnt, engine):
+        if self._diversity_enabled():
+            # Reporter checkpoints precede Python-side velocity reinjection.
+            # Capture the physical state after that update, before sealing it.
+            engine.save_checkpoint('checkpoint.chk')
+        self._save_correction_state(loop, cnt)
+
+    def _excite_control_vector(self, q, energy, masses):
+        if not self._diversity_enabled():
+            return self.mode_exciter.excite(q, energy, masses)
+        # Q is a direction in mass-weighted coordinates, not Cartesian velocity.
+        q = np.asarray(q, dtype=float)
+        masses = np.asarray(masses, dtype=float)
+        if masses.shape != (len(q),) or not np.isfinite(masses).all() or np.any(masses <= 0):
+            raise ValueError("diversification requires positive finite atomic masses")
+        if not np.isfinite(q).all() or np.linalg.norm(q) < 1e-14 or not np.isfinite(energy) or energy < 0:
+            raise ValueError("excitation requires a finite nonzero direction and non-negative energy")
+        return np.sqrt(2 * energy) * q / np.linalg.norm(q) / np.sqrt(masses)[:, None]
+
+    def _is_harmonized(self) -> bool:
+        """
+        Return whether the harmonized ENM-recalculation method is active.
+
+        Returns:
+            bool: True if ``--recalc`` is set and ``--recalc-method`` is
+                ``harmonized``; False otherwise (including parameter files
+                written by versions that predate these flags).
+        """
+        return (bool(getattr(self.args, 'recalc', False))
+                and getattr(self.args, 'recalc_method', 'random') == 'harmonized')
+
+    def _enm_selection_atoms(self) -> mda.AtomGroup:
+        """
+        Return the excitation/correction atoms: the ENM representative atoms
+        within the user-provided selection.
+
+        The user selection (``-sel``) is always evaluated first, then reduced
+        to the atoms that carry the normal-mode vectors:
+
+          - Cα model: protein Cα atoms and the nucleic SBP beads
+            (P, C1', C2) -- the same beads built by
+            ``ENMCalculator._create_ca_system``.
+          - HEAVY / CHARMM models: all non-hydrogen atoms.
+
+        Returns:
+            mda.AtomGroup: Sorted, unique atoms of the reference Universe.
+
+        Raises:
+            ValueError: If the resulting selection is empty.
+        """
+        base = self._ref_universe.select_atoms(self.args.selection)
+        if self.args.model.lower() == 'ca':
+            protein_ca = base.select_atoms("protein and name CA")
+            nucleic    = base.select_atoms("nucleic")
+            sbp        = nucleic[np.isin(nucleic.names, self._SBP_BEAD_NAMES)]
+            atoms      = protein_ca | sbp
+        else:
+            atoms = base.select_atoms("not name H*")
+
+        if atoms.n_atoms == 0:
+            raise ValueError(
+                f"Selection '{self.args.selection}' contains no ENM representative "
+                f"atoms for model '{self.args.model}'."
+            )
+        return atoms
+
+    def _validate_enm_selection(self, sel_ix: np.ndarray) -> None:
+        """
+        Verify that every excitation atom belongs to the ENM atom set
+        (``protein or nucleic``), so that ENM recalculation can map mode
+        vectors onto the selection.
+
+        Called at the start of each replica with ``--recalc`` so that an
+        incompatible selection (e.g. one including ions) fails immediately
+        rather than at the first correction.
+
+        Args:
+            sel_ix (np.ndarray): System indices of the excitation atoms.
+
+        Raises:
+            ValueError: If any selected atom is neither protein nor nucleic.
+        """
+        enm_ix = set(int(i) for i in self._ref_universe.select_atoms("protein or nucleic").ix)
+        outside = [int(i) for i in sel_ix if int(i) not in enm_ix]
+        if outside:
+            raise ValueError(
+                "--recalc requires every excitation atom to be protein or nucleic; "
+                f"{len(outside)} selected atom(s) are not (first indices: {outside[:10]})."
+            )
+
+    def _read_enm_basis(self, base_name: str, mode_numbers: List[int], rep_dir: str,
+                        sel_ix: Optional[np.ndarray] = None) -> np.ndarray:
+        """
+        Read ENM mode vectors and reduce them to the excitation atom subset.
+
+        Mode ``.xyz`` files written by ``ENMCalculator.write_nm_vectors`` hold
+        one vector per atom of the ENM input structure (``protein or nucleic``)
+        with zeros on atoms that are not ENM representatives. When ``sel_ix``
+        is given, the rows belonging to the selected atoms are extracted.
+
+        Args:
+            base_name (str): Base name of the ENM run; the mode files are read
+                from ``{rep_dir}/{base_name}_enm/``.
+            mode_numbers (list[int]): Mode numbers to read, in order.
+            rep_dir (str): Replica working directory containing the ENM folder.
+            sel_ix (np.ndarray, optional): System indices of the excitation
+                atoms. If None, the full per-file vectors are returned.
+
+        Returns:
+            np.ndarray: Array of shape (n_modes, n_atoms, 3), with
+                ``n_atoms = len(sel_ix)`` when ``sel_ix`` is given.
+
+        Raises:
+            FileNotFoundError: If the ENM directory or a mode file is missing.
+            ValueError: If a selected atom is not protein/nucleic, or a mode
+                file has an unexpected atom count.
+            RuntimeError: If the assembled basis has an invalid shape.
+        """
+        enm_dir = os.path.join(rep_dir, f"{base_name}_enm")
+        prefix = "ca" if self.args.model.lower() == 'ca' else "heavy"
+
+        if not os.path.isdir(enm_dir):
+            raise FileNotFoundError(f"ENM directory not found: {enm_dir}")
+
+        # Atoms of the ENM input structure, in file order (see ENMCalculator.compute_enm)
+        enm_ix = np.asarray(self._ref_universe.select_atoms("protein or nucleic").ix, dtype=int)
+        enm_local = {int(full_ix): local_ix for local_ix, full_ix in enumerate(enm_ix)}
+
+        mode_local_ix = None
+        if sel_ix is not None:
+            sel_ix = np.asarray(sel_ix, dtype=int)
+            missing = [int(ix) for ix in sel_ix if int(ix) not in enm_local]
+            if missing:
+                raise ValueError(
+                    "Some selected atoms are not protein or nucleic atoms; "
+                    f"first missing full-system indices: {missing[:10]}"
+                )
+            mode_local_ix = np.asarray([enm_local[int(ix)] for ix in sel_ix], dtype=int)
+
+        modes = []
+        for mode_num in mode_numbers:
+            fn = os.path.join(enm_dir, f"{base_name}_{prefix}_mode_{mode_num}.xyz")
+            if not os.path.exists(fn):
+                raise FileNotFoundError(f"ENM mode file {fn} not found")
+
+            u_mode = mda.Universe(fn, format="XYZ")
+            arr = u_mode.atoms.positions.astype(float).copy()
+            n_mode_atoms = arr.shape[0]
+
+            if sel_ix is None:
+                arr_sel = arr
+            elif n_mode_atoms == len(enm_ix):
+                arr_sel = arr[mode_local_ix]
+            elif n_mode_atoms == self.n_atoms:
+                arr_sel = arr[sel_ix]
+            elif n_mode_atoms == len(sel_ix):
+                arr_sel = arr
+            else:
+                raise ValueError(
+                    f"Unexpected number of atoms in ENM mode file {fn}: "
+                    f"{n_mode_atoms}. Expected {len(enm_ix)} protein/nucleic atoms, "
+                    f"{self.n_atoms} system atoms, or {len(sel_ix)} selected atoms."
+                )
+            modes.append(arr_sel)
+
+        basis = np.asarray(modes, dtype=float)
+        if basis.ndim != 3 or basis.shape[-1] != 3:
+            raise RuntimeError(f"Invalid ENM mode array shape: {basis.shape}")
+        if sel_ix is not None and basis.shape[1] != len(sel_ix):
+            raise RuntimeError(
+                f"Reduced ENM basis contains {basis.shape[1]} atoms; expected {len(sel_ix)}."
+            )
+        return basis
 
     def _save_correction_state(self, loop: int, cnt: int) -> None:
         """
@@ -227,6 +433,8 @@ class SimulationRunner:
                                         mirrors the original correc_ref.coor / average_{loop}.coor
                                         files so that restarts can resume the adaptive
                                         direction-correction without re-loading NAMD binaries
+          _state_enm_basis_modes.npy  — active ENM subspace U_m (harmonized method only)
+          _state_enm_basis_ref_pos_nm.npy — positions U_m refers to (harmonized method only)
 
         Args:
             loop (int): Current cycle number.
@@ -243,11 +451,32 @@ class SimulationRunner:
         avg = self._avg_pos_nm if self._avg_pos_nm is not None else self._correc_ref_pos_nm
         np.save("_state_avg_pos_nm.npy",         avg)
         # Persist the adaptive ENM subspace so a restart preserves continuity
-        # across the last accepted U -> V update.
+        # across the last accepted U_m -> V_harm update.
         if self._enm_basis_modes is not None:
             np.save("_state_enm_basis_modes.npy", self._enm_basis_modes)
         if self._enm_basis_ref_pos_nm is not None:
             np.save("_state_enm_basis_ref_pos_nm.npy", self._enm_basis_ref_pos_nm)
+        if self._diversity_enabled():
+            if self._enm_reservoir_modes is None:
+                raise RuntimeError("cannot save beta state without the transported reservoir")
+            np.save("_state_enm_reservoir_modes.npy", self._enm_reservoir_modes)
+            with open("_state_enm_diversity.json", "w") as stream:
+                json.dump({"schema": 3, "beta": self.args.subspace_beta,
+                           "beta_count": self._beta_count(),
+                           "alpha": self.args.subspace_alpha,
+                           "active_modes": self.args.modes,
+                           "search_modes": self._get_subspace_search_modes(
+                               [int(x) for x in self.args.modes.split(',')]),
+                           "metric": "mass-weighted/current-md-frame-v1",
+                           "cycle": loop, "cnt": cnt,
+                           "checkpoint_sha256": self._state_digest('checkpoint.chk')
+                               if os.path.isfile('checkpoint.chk') else None,
+                           "state_sha256": {name: self._state_digest(name) for name in (
+                               '_state_cntrl_vec.npy', '_state_exc_vel_akma.npy',
+                               '_state_correc_ref_pos_nm.npy', '_state_align_ref_pos_nm.npy',
+                               '_state_init_pos_nm.npy', '_state_avg_pos_nm.npy',
+                               '_state_enm_basis_modes.npy', '_state_enm_basis_ref_pos_nm.npy',
+                               '_state_enm_reservoir_modes.npy')}}, stream, indent=2)
         with open("correction_state.json", 'w') as fh:
             json.dump({'cycle': loop, 'cnt': cnt,
                        'qrms_correc': self.qrms_correc}, fh, indent=2)
@@ -280,9 +509,56 @@ class SimulationRunner:
             self._enm_basis_modes = np.load("_state_enm_basis_modes.npy")
         if os.path.exists("_state_enm_basis_ref_pos_nm.npy"):
             self._enm_basis_ref_pos_nm = np.load("_state_enm_basis_ref_pos_nm.npy")
+        if self._diversity_enabled():
+            # No silent reinitialization: it would erase the large-space memory.
+            if not all(os.path.isfile(name) for name in (
+                    "_state_enm_basis_modes.npy", "_state_enm_basis_ref_pos_nm.npy")):
+                raise ValueError("beta restart requires saved active basis and reference")
+            with open("_state_enm_diversity.json") as stream:
+                metadata = json.load(stream)
+            state_cycle = metadata.pop('cycle')
+            state_cnt = metadata.pop('cnt')
+            checkpoint_hash = metadata.pop('checkpoint_sha256')
+            hashes = metadata.pop('state_sha256')
+            for name, digest in hashes.items():
+                if self._state_digest(name) != digest:
+                    raise ValueError(f"beta restart contains inconsistent state: {name}")
+            if checkpoint_hash is not None and self._state_digest('checkpoint.chk') != checkpoint_hash:
+                raise ValueError("beta checkpoint does not match saved adaptive state")
+            expected = {"schema": 3, "beta": self.args.subspace_beta,
+                        "beta_count": self._beta_count(),
+                        "alpha": self.args.subspace_alpha,
+                        "active_modes": self.args.modes,
+                        "search_modes": self._get_subspace_search_modes(
+                            [int(x) for x in self.args.modes.split(',')]),
+                        "metric": "mass-weighted/current-md-frame-v1"}
+            # Schema 2 is the fixed 3+3 format from pyAdMD 3.6.0.
+            if metadata.get("schema") == 2 and len(self.args.modes.split(",")) == 3:
+                metadata = {"beta_count": 3, **metadata, "schema": 3}
+            if metadata != expected:
+                raise ValueError("beta restart state differs from saved configuration")
+            self._enm_reservoir_modes = np.load("_state_enm_reservoir_modes.npy")
+            if self._enm_basis_modes is None or self._enm_basis_ref_pos_nm is None:
+                raise ValueError("beta restart requires both active basis and reference")
+            expected_shape = (len(expected['search_modes']), len(self._enm_selection_atoms()), 3)
+            expected_active_shape = (len(self.args.modes.split(",")), *expected_shape[1:])
+            if self._enm_basis_modes.shape != expected_active_shape or not np.isfinite(self._enm_basis_modes).all():
+                raise ValueError("invalid active basis in beta restart state")
+            if self._enm_reservoir_modes.shape != expected_shape or not np.isfinite(self._enm_reservoir_modes).all():
+                raise ValueError("invalid reservoir in beta restart state")
         with open("correction_state.json") as fh:
             cs = json.load(fh)
+        if self._diversity_enabled() and (cs['cycle'] != state_cycle or cs['cnt'] != state_cnt):
+            raise ValueError("beta scalar state does not match the sealed adaptive state")
         return cs['cycle'], cs['cnt'], cs['qrms_correc']
+
+    def _reset_fresh_replica_state(self) -> None:
+        """Isolate fresh replicas; restart loads persisted state separately."""
+        self.qrms_correc = 0.5
+        self._avg_pos_nm = None
+        self._enm_basis_modes = None
+        self._enm_basis_ref_pos_nm = None
+        self._enm_reservoir_modes = None
 
     def run_simulation(self, rep: int, start_loop: int, end_loop: int,
                        correction_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -304,22 +580,22 @@ class SimulationRunner:
         """
         rep_dir = f"{self.cwd}/rep{rep}"
 
-        # Atom selection for projections/corrections
-        if self.args.model.lower() == 'ca':
-            sel_type = self.args.selection + " and name CA"
-        else:
-            sel_type = self.args.selection + " and not name H*"
-
-        # Pre-compute selection indices and masses (constant for this replica)
+        # Excitation atoms: ENM representative atoms within the user selection
         # Use the pre-built reference Universe instead of re-reading NAMD binary.
-        _sel   = self._ref_universe.select_atoms(sel_type)
+        _sel   = self._enm_selection_atoms()
         sel_ix: np.ndarray     = _sel.ix        # (n_sel,) system atom indices
         sel_masses: np.ndarray = _sel.masses    # (n_sel,) amu
         n_sel: int             = len(sel_ix)
         del _sel
 
+        if getattr(self.args, 'recalc', False):
+            self._validate_enm_selection(sel_ix)
+
         ## == NEW RUN == ##
         if start_loop == 0:
+            self._reset_fresh_replica_state()
+            with open(os.path.join(rep_dir, "dcd_cadence.json"), "w") as stream:
+                json.dump({"cycles_per_frame": 5}, stream)
             if self.args.no_correc:
                 print(f"\n{self.console.PGM_NAM}{self.console.HGH}Starting Standard MDeNM "
                       f"for {self.console.EXT}Replica {rep}{self.console.STD}")
@@ -333,7 +609,7 @@ class SimulationRunner:
             os.makedirs(rep_dir, exist_ok=True)
             os.chdir(rep_dir)
 
-            # DAVID - reinjection monitoring
+            # DAVID - temporary validation logging: reinjection monitoring
             reinjection_count = 0
             reinjection_log = "reinjection_events.out"
             with open(reinjection_log, "w") as f:
@@ -350,25 +626,18 @@ class SimulationRunner:
             q_vec_sel  = q_vec_full[sel_ix]           # selection subset, Å
 
             # Compute excitation velocity (AKMA units, selection subset)
-            exc_vel_sel = self.mode_exciter.excite(q_vec_sel, self.energy, sel_masses)
+            exc_vel_sel = self._excite_control_vector(q_vec_sel, self.energy, sel_masses)
             print(f"{self.console.PGM_NAM}Writing the excitation vector with a Ek injection of {self.console.EXT}{self.energy}{self.console.STD} kcal/mol.")
 
-            #DAVID
-            # Convert AKMA to nm/ps
+            # Convert AKMA to nm/ps and ADD to initial velocities
             exc_vel_nm_ps = exc_vel_sel * AKMA_VEL_TO_NM_PS
-
-            # Create an independent initial state for this replica.
-            # self._init_state must remain unchanged so that every replica
-            # starts from exactly the same coordinates, velocities and box.
-            replica_state = SystemState(
-                positions_nm=self._init_state.positions_nm.copy(),
-                velocities_nm_ps=self._init_state.velocities_nm_ps.copy(),
-                box_vectors_nm=self._init_state.box_vectors_nm.copy(),
+            replica_velocities_nm_ps = self._init_state.velocities_nm_ps.copy()
+            replica_velocities_nm_ps[sel_ix] += exc_vel_nm_ps
+            replica_init_state = SystemState(
+                positions_nm=self._init_state.positions_nm,
+                velocities_nm_ps=replica_velocities_nm_ps,
+                box_vectors_nm=self._init_state.box_vectors_nm,
             )
-
-            # Add this replica's excitation only to its private copy
-            replica_state.velocities_nm_ps[sel_ix] += exc_vel_nm_ps
-            #DAVIDEND
 
             # Store full-system excitation vector (AKMA) for potential rescaling
             self._cntrl_vec    = np.zeros((self.n_atoms, 3))
@@ -376,15 +645,18 @@ class SimulationRunner:
             self._exc_vel_akma = np.zeros((self.n_atoms, 3))
             self._exc_vel_akma[sel_ix] = exc_vel_sel
 
-            # Write the combination and the excited vector
+            # Write the combination and the excited vector (full-system arrays,
+            # so that the selected atoms land on their own rows)
             # cntrl_vector.vec: unit direction vector Q (used for projections each loop)
             # excitation.vel:   velocity-scaled vector actually added to the NAMD velocities
             self.mode_exciter._write_vector(self._cntrl_vec, "cntrl_vector.vec", self.sys_coor)
             self.mode_exciter._write_vector(self._exc_vel_akma, "excitation.vel", self.sys_coor)
 
-            # Archive the initial Q and excitation velocity as vector set 1.
-            shutil.copy("cntrl_vector.vec", "cntrl_vector.vec.1")
-            shutil.copy("excitation.vel", "excitation.vel.1")
+            # In harmonized mode the archive index N is the N-th Q_final;
+            # the initial Q is vector set 1.
+            if self._is_harmonized():
+                shutil.copy("cntrl_vector.vec", "cntrl_vector.vec.1")
+                shutil.copy("excitation.vel", "excitation.vel.1")
 
             # Initialise position caches and correction references
             self._curr_pos_nm       = self._init_pos_nm.copy()
@@ -392,11 +664,9 @@ class SimulationRunner:
             self._correc_ref_pos_nm = self._init_pos_nm.copy()
             self._align_ref_pos_nm  = self._init_pos_nm.copy()
 
-            # Establish the initial ENM subspace once, on the same selected
-            # atoms used for later adaptive recalculations.  This does not alter
-            # the OpenMM system; it only stores the reference basis U.
-            if (getattr(self.args, 'recalc', False)
-                    and getattr(self.args, 'recalc_method', 'random') == 'harmonized'):
+            # Establish the initial ENM subspace U_m once, on the excitation
+            # atoms. This does not alter the OpenMM system.
+            if self._is_harmonized():
                 nm_list = [int(s) for s in self.args.modes.split(',')]
                 self._initialize_enm_subspace(nm_list, sel_ix)
 
@@ -410,23 +680,20 @@ class SimulationRunner:
                 self._temperature,
                 platform_name=self._platform,
                 n_threads=self._n_threads,
-                friction_per_ps=self._nh_frequency,
                 device_index=0,          # use GPU 0 for all replicas
                 rep_num=rep,
                 is_restart=False,
                 full_ener=getattr(self.args, 'full_ener', False),
                 n_steps=getattr(self.args, 'n_steps', 50),
+                friction_per_ps=self._nh_frequency,
             )
-            #DAVID
-            #engine.initialize_state(self._init_state)
-            engine.initialize_state(replica_state)
-            #DAVIDEND
+            engine.initialize_state(replica_init_state)
 
         ## == RESTART / APPEND == ##
         else:
             os.chdir(rep_dir)
 
-            # DAVID - reinjection monitoring on restart
+            # DAVID - temporary validation logging: reinjection monitoring on restart
             reinjection_log = "reinjection_events.out"
             if os.path.exists(reinjection_log):
                 with open(reinjection_log) as f:
@@ -446,6 +713,8 @@ class SimulationRunner:
             try:
                 loop, cnt, self.qrms_correc = self._load_correction_state()
             except FileNotFoundError:
+                if self._diversity_enabled():
+                    raise RuntimeError("beta restart is incomplete; refusing legacy reinitialization")
                 # Fallback: scalar-only state (legacy JSON without .npy files)
                 if correction_state and os.path.exists("correction_state.json"):
                     with open("correction_state.json") as fh:
@@ -460,7 +729,7 @@ class SimulationRunner:
                     vec_file = f"{self.cwd}/rep-struct-list/rep{rep}_vector.vec"
                     q_vec_full = NAMDInputReader.read_nm_vector(self.psffile, vec_file)
                     q_vec_sel  = q_vec_full[sel_ix]
-                    exc_vel_sel = self.mode_exciter.excite(q_vec_sel, self.energy, sel_masses)
+                    exc_vel_sel = self._excite_control_vector(q_vec_sel, self.energy, sel_masses)
                     self._cntrl_vec    = np.zeros((self.n_atoms, 3))
                     self._cntrl_vec[sel_ix] = q_vec_sel
                     self._exc_vel_akma = np.zeros((self.n_atoms, 3))
@@ -477,13 +746,18 @@ class SimulationRunner:
             # to avoid atom-count mismatch errors from mda.Universe.
             dcd_path = f"rep{rep}.dcd"
             if os.path.exists(dcd_path):
+                cadence = os.path.join(rep_dir, "dcd_cadence.json")
+                if not os.path.exists(cadence) or json.load(open(cadence)).get("cycles_per_frame") != 5:
+                    raise ValueError("DCD cadence missing/incompatible: this release requires a fresh run")
                 n_dcd_frames = _count_dcd_frames(dcd_path)
+                if self._diversity_enabled() and n_dcd_frames != loop // 5:
+                    raise ValueError("beta DCD/checkpoint/state cycles differ; refusing implicit synchronization")
                 if n_dcd_frames > 0:
-                    if n_dcd_frames > loop:
+                    if 5 * n_dcd_frames > loop:
                         print(f"{self.console.PGM_NAM}DCD sync: advancing loop from "
-                              f"{self.console.WRN}{loop}{self.console.STD} to {self.console.EXT}{n_dcd_frames}{self.console.STD} "
-                              f"frames found in {self.console.EXT}{dcd_path}{self.console.STD}.")
-                        loop = n_dcd_frames
+                              f"{self.console.WRN}{loop}{self.console.STD} to {self.console.EXT}{5 * n_dcd_frames}{self.console.STD} "
+                              f"cycles represented by frames found in {self.console.EXT}{dcd_path}{self.console.STD}.")
+                        loop = 5 * n_dcd_frames
                     else:
                         print(f"{self.console.PGM_NAM}DCD sync: {self.console.EXT}{dcd_path}{self.console.STD} has "
                               f"{self.console.EXT}{n_dcd_frames}{self.console.STD} frames, consistent with JSON cycle "
@@ -530,12 +804,12 @@ class SimulationRunner:
                 self._temperature,
                 platform_name=self._platform,
                 n_threads=self._n_threads,
-                friction_per_ps=self._nh_frequency,
                 device_index=0,          # use GPU 0 for all replicas
                 rep_num=rep,
                 is_restart=True,
                 full_ener=getattr(self.args, 'full_ener', False),
                 n_steps=getattr(self.args, 'n_steps', 50),
+                friction_per_ps=self._nh_frequency,
             )
             chk = "checkpoint.chk"
             if not os.path.exists(chk):
@@ -546,7 +820,7 @@ class SimulationRunner:
 
             # DCD APPEND
             # Force currentStep to exactly loop * n_steps so the reporter
-            # fires on the very first simulation.step() call of the restart.
+            # fires at the next multiple of five cycles after restart.
             _n_steps_per_cycle = getattr(self.args, 'n_steps', 50)
             _expected_step     = loop * _n_steps_per_cycle
             _chk_step          = engine.simulation.currentStep
@@ -556,7 +830,13 @@ class SimulationRunner:
                   f"OpenMM step {_chk_step} ({_chk_time_ps:.2f} ps, "
                   f"~cycle {_chk_cycle}); DCD/JSON cycle is {loop}.")
             if _chk_step != _expected_step:
+                if self._diversity_enabled():
+                    raise ValueError("beta checkpoint step differs from adaptive state")
                 engine.simulation.currentStep = _expected_step
+            if self._diversity_enabled():
+                loaded = engine.simulation.context.getState(getPositions=True)
+                self._curr_pos_nm = np.asarray(loaded.getPositions(asNumpy=True).value_in_unit(unit.nanometer)).copy()
+                self._prev_pos_nm = self._curr_pos_nm.copy()
 
         # ═══════════════════════════════════════════════════════════════════
         # MAIN SIMULATION LOOP
@@ -573,14 +853,13 @@ class SimulationRunner:
             self._prev_pos_nm = self._curr_pos_nm.copy()
             self._curr_pos_nm = pos_nm
 
-            # ADAPTIVE RMS / DIRECTION CHECK
-            # rms_check measures displacement along the current Q relative to
-            # the last accepted correction reference.  As in the original
-            # force-field aMDeNM algorithm, reaching the RMS gate only triggers
-            # the angular direction test.  In harmonized mode, ENM
-            # recomputation/harmonization is performed only after that angular
-            # test has actually produced a new corrected direction Qcorr.
-
+            # DIRECTION CORRECTION CHECK
+            # The rms_check measures how far the system has moved along Q since the
+            # last correction reference.  When it reaches qrms_correc, _correct_excitation_direction
+            # is called, which unconditionally advances the reference window and
+            # conditionally replaces Q (only when motion has diverged > 60° from Q).
+            # qrms_correc is incremented here (outer gate) so the window keeps growing
+            # even in cycles where the angle test does not trigger a replacement.
             if not self.args.no_correc and not self.args.fixed:
                 curr_sel  = self._curr_pos_nm[sel_ix]       * 10.0  # nm to Å
                 ref_sel   = self._correc_ref_pos_nm[sel_ix]  * 10.0
@@ -596,46 +875,37 @@ class SimulationRunner:
                 q_proj_chk  = np.sum(diff_corr * cntrl_sel)
                 rms_check   = np.sqrt((q_proj_chk ** 2) / np.sum(sel_masses))
 
-                # Adaptive direction correction / ENM recalculation
+                # Correct the excitation direction or recompute ENM modes
                 if rms_check >= self.qrms_correc:
-                    if hasattr(self.args, 'recalc') and self.args.recalc:
+                    if getattr(self.args, 'recalc', False):
                         nm_list = [int(s) for s in self.args.modes.split(',')]
-                        method = getattr(self.args, 'recalc_method', 'random')
 
-                        if method == 'harmonized':
-                            # Follow the original force-field aMDeNM correction
-                            # algorithm exactly up to Qcorr: the RMS gate opens
-                            # the angular test, and Q is changed only when that
-                            # angular criterion is satisfied.
+                        if self._is_harmonized():
+                            # The RMS gate opens the historical angular test; Q is
+                            # replaced only when that test is satisfied (Q_corr).
+                            # ENM recalculation and subspace harmonization extend
+                            # a TRUE correction, never an RMS-only event:
+                            # 1 correction = 1 ENM recalculation = 1 harmonization
+                            # = 1 Q_final.
                             cnt_before = cnt
                             cnt = self._correct_excitation_direction(
-                                rep, loop,
-                                self._cntrl_vec, cnt,
+                                rep, loop, self._cntrl_vec, cnt,
                                 sel_ix, sel_masses
                             )
-
-                            # Harmonization is an extension of a *true* direction
-                            # correction, not an independent RMS-triggered update.
-                            # Therefore no ENM recalculation and no Q transport
-                            # occur when the angular test leaves Q unchanged.
                             if cnt > cnt_before:
-                                self._recompute_enm_modes(
-                                    rep, loop, nm_list, cnt
-                                )
+                                self._recompute_enm_modes(rep, loop, nm_list, cnt)
                         else:
-                            # Historical/random ENM recalculation remains unchanged.
-                            self._recompute_enm_modes(
-                                rep, loop, nm_list, cnt
-                            )
+                            # Random method (3.4.0 behavior): the RMS gate alone
+                            # triggers ENM recomputation + random recombination.
+                            self._recompute_enm_modes(rep, loop, nm_list, cnt)
                             cnt += 1
                     else:
-                        # Original non-recalc aMDeNM direction correction.
+                        # Otherwise, correct the Q vector
                         cnt = self._correct_excitation_direction(
                             rep, loop,
                             self._cntrl_vec, cnt,
                             sel_ix, sel_masses
                         )
-
                     # Update the RMS threshold after a triggered window
                     self.qrms_correc += self.globfreq
 
@@ -661,7 +931,7 @@ class SimulationRunner:
             curr_sel_coor = self._curr_pos_nm[sel_ix] * 10.0    # nm to Å
             init_sel_coor = self._init_pos_nm[sel_ix]  * 10.0
 
-            # Mass-weight the displacement using only the sel_type atom masses
+            # Mass-weight the displacement using only the selected atom masses
             diff_coor  = np.zeros((self.n_atoms, 3))
             diff_coor[sel_ix] = ((curr_sel_coor - init_sel_coor).T * np.sqrt(sel_masses)).T
 
@@ -674,7 +944,7 @@ class SimulationRunner:
             # Skip EK rescaling for standard MDeNM
             if self.args.no_correc:
                 if loop % 10 == 0:
-                    self._save_correction_state(loop, cnt)
+                    self._save_cycle_state(loop, cnt, engine)
                 continue
 
             # RESCALE KINETIC ENERGY ACCORDING TO VALUES PROJECTED ONTO VECTOR Q
@@ -684,7 +954,7 @@ class SimulationRunner:
             # preventing over-excitation that could distort the protein structure.
             # Both thresholds are set to ±25% of the target excitation energy.
             if (ek_vel < self.bottom) or (ek_vel > self.top):
-                # DAVID - log velocity reinjection
+                # DAVID - temporary validation logging: velocity reinjection
                 reinjection_count += 1
                 reason = "LOW" if ek_vel < self.bottom else "HIGH"
                 time_ps = loop * self.args.n_steps * 0.002
@@ -714,7 +984,7 @@ class SimulationRunner:
                 new_vel_akma     = vel_akma + (self._exc_vel_akma - v_proj_akma_phys)
                 engine.set_velocities(new_vel_akma * AKMA_VEL_TO_NM_PS)
 
-                # DAVID - diagnostic EkQ immediately after reinjection
+                # DAVID - temporary validation logging: EkQ immediately after reinjection
                 new_vel_mw = (new_vel_akma.T * np.sqrt(self.sys_mass)).T
                 new_velo = np.sum(new_vel_mw * self._cntrl_vec)
                 new_v_proj_akma = new_velo * self._cntrl_vec
@@ -729,8 +999,10 @@ class SimulationRunner:
                 # DAVIDEND
 
             if loop % 10 == 0:
-                self._save_correction_state(loop, cnt)
+                self._save_cycle_state(loop, cnt, engine)
 
+        if self._diversity_enabled():
+            self._save_cycle_state(loop, cnt, engine)
         # Write projections into files
         for data, tag in zip((vp, ek, qp, rmsp), ("vp", "ek", "coor", "rms")):
             with open(f"{tag}-proj.out", 'w') as fh:
@@ -738,96 +1010,34 @@ class SimulationRunner:
 
         return {'cnt': cnt, 'qrms_correc': self.qrms_correc}
 
-    def _read_enm_basis(self,
-                        base_name: str,
-                        mode_numbers: List[int],
-                        rep_dir: str,
-                        sel_ix: np.ndarray | None = None) -> np.ndarray:
-        """Read ENM eigenvectors and, when requested, reduce them to the ENM atom subset.
-
-        For CA ENM, pyAdMD mode XYZ files may contain one vector for every protein
-        atom even though the ENM itself is defined only on protein C-alpha atoms.
-        In that case, ``sel_ix`` (full-system indices) is mapped to protein-local
-        indices and only the selected vectors are returned.
-
-        Returns
-        -------
-        np.ndarray
-            Array shaped (n_modes, n_selected_atoms, 3) when ``sel_ix`` is given.
-        """
-        enm_dir = os.path.join(rep_dir, f"{base_name}_enm")
-        prefix = "ca" if self.args.model.lower() == 'ca' else "heavy"
-
-        if not os.path.isdir(enm_dir):
-            raise FileNotFoundError(f"ENM directory not found: {enm_dir}")
-
-        protein_ix = np.asarray(
-            self._ref_universe.select_atoms("protein").ix,
-            dtype=int
-        )
-        protein_local = {
-            int(full_ix): local_ix
-            for local_ix, full_ix in enumerate(protein_ix)
-        }
-
-        mode_local_ix = None
-        if sel_ix is not None:
-            sel_ix = np.asarray(sel_ix, dtype=int)
-            missing = [int(ix) for ix in sel_ix if int(ix) not in protein_local]
-            if missing:
-                raise ValueError(
-                    "Some selected ENM atoms are not protein atoms; "
-                    f"first missing full-system indices: {missing[:10]}"
-                )
-            mode_local_ix = np.asarray(
-                [protein_local[int(ix)] for ix in sel_ix],
-                dtype=int
-            )
-
-        modes = []
-        for mode_num in mode_numbers:
-            fn = os.path.join(
-                enm_dir,
-                f"{base_name}_{prefix}_mode_{mode_num}.xyz"
-            )
-            if not os.path.exists(fn):
-                raise FileNotFoundError(f"ENM mode file {fn} not found")
-
-            u_mode = mda.Universe(fn, format="XYZ")
-            arr = u_mode.atoms.positions.astype(float).copy()
-            n_mode_atoms = arr.shape[0]
-
-            if sel_ix is None:
-                arr_sel = arr
-            elif n_mode_atoms == len(sel_ix):
-                arr_sel = arr
-            elif n_mode_atoms == len(protein_ix):
-                arr_sel = arr[mode_local_ix]
-            elif n_mode_atoms == self.n_atoms:
-                arr_sel = arr[sel_ix]
-            else:
-                raise ValueError(
-                    f"Unexpected number of atoms in ENM mode file {fn}: "
-                    f"{n_mode_atoms}. Expected {len(sel_ix)} selected atoms, "
-                    f"{len(protein_ix)} protein atoms, or {self.n_atoms} system atoms."
-                )
-
-            modes.append(arr_sel)
-
-        basis = np.asarray(modes, dtype=float)
-        if basis.ndim != 3 or basis.shape[-1] != 3:
-            raise RuntimeError(f"invalid ENM mode array shape: {basis.shape}")
-
-        if sel_ix is not None and basis.shape[1] != len(sel_ix):
-            raise RuntimeError(
-                f"Reduced ENM basis contains {basis.shape[1]} atoms; "
-                f"expected {len(sel_ix)}."
-            )
-
-        return basis
+    # ------------------------------------------------------------------ #
+    # Harmonized ENM subspace tracking                                    #
+    # ------------------------------------------------------------------ #
 
     def _initialize_enm_subspace(self, nm_parsed: List[int], sel_ix: np.ndarray) -> None:
-        """Compute and store the initial ENM basis U on the ENM atom selection."""
+        """
+        Compute and store the initial active ENM subspace U_m.
+
+        The ENM is computed on the current structure (honoring ``--rtb``) and
+        the ``nm_parsed`` mode vectors are reduced to the excitation atoms.
+        The OpenMM system is not altered.
+
+        Args:
+            nm_parsed (list[int]): Active mode numbers (defines the dimension m).
+            sel_ix (np.ndarray): System indices of the excitation atoms.
+
+        Raises:
+            RuntimeError: If the basis atom count does not match ``sel_ix``.
+
+        Note:
+            On a restart without persisted basis files, this is also called
+            from ``_transport_q_through_enm_subspace`` at the *current*
+            structure, so the first transport then starts from a fully
+            overlapping subspace.
+        """
+        if self._diversity_enabled():
+            self._initialize_diversity_subspace(nm_parsed, sel_ix)
+            return
         current_pos_ang = self._curr_pos_nm * 10.0
         base_name = "subspace_initial"
         enm_calc = ENMCalculator(self.console)
@@ -838,6 +1048,7 @@ class SimulationRunner:
             nm_parsed=nm_parsed,
             input_dir=os.getcwd(),
             psffile=self.psffile,
+            rtb=getattr(self.args, 'rtb', False),
         )
         self._enm_basis_modes = self._read_enm_basis(
             base_name, nm_parsed, os.getcwd(), sel_ix=sel_ix
@@ -849,25 +1060,166 @@ class SimulationRunner:
             )
         self._enm_basis_ref_pos_nm = self._curr_pos_nm.copy()
         print(f"{self.console.PGM_NAM}Initial ENM subspace stored: "
-              f"{len(nm_parsed)} modes on {len(sel_ix)} selected atoms.")
+              f"{self.console.EXT}{len(nm_parsed)}{self.console.STD} modes on "
+              f"{self.console.EXT}{len(sel_ix)}{self.console.STD} selected atoms.")
+
+    def _read_diversity_spectrum(self, base_name, search_modes, sel_ix):
+        prefix = "ca" if self.args.model.lower() == 'ca' else "heavy"
+        path = os.path.join(f"{base_name}_enm",
+                            f"{base_name}_{prefix}_diversity_spectrum.npz")
+        with np.load(path, allow_pickle=False) as data:
+            if int(data['schema']) != 1 or list(data['mode_numbers']) != search_modes:
+                raise ValueError("diversity spectrum mode order/schema mismatch")
+            enm_ix = np.asarray(self._ref_universe.select_atoms("protein or nucleic").ix)
+            full_ix = enm_ix[data['atom_input_indices']]
+            if len(set(full_ix)) != len(full_ix) or not np.isin(full_ix, sel_ix).all():
+                raise ValueError("beta requires the whole ENM representative-atom selection")
+            local = {int(full): i for i, full in enumerate(sel_ix)}
+            rows = np.array([local[int(i)] for i in full_ix])
+            basis = np.zeros((len(search_modes), len(sel_ix), 3))
+            basis[:, rows] = data['modes']
+            flat = basis.reshape(len(search_modes), -1)
+            if not np.isfinite(flat).all() or not np.allclose(flat @ flat.T, np.eye(len(search_modes)), atol=1e-7):
+                raise ValueError("beta spectrum is not a complete orthonormal mass-weighted basis")
+            return basis, data['stiffness'].copy()
+
+    def _initialize_diversity_subspace(self, nm_parsed, sel_ix):
+        search = self._get_subspace_search_modes(nm_parsed)
+        base = "subspace_initial"
+        ENMCalculator(self.console).compute_enm(
+            positions_ang=self._curr_pos_nm * 10.0, base_name=base,
+            nm_type=self.args.model.lower(), nm_parsed=search,
+            input_dir=os.getcwd(), psffile=self.psffile,
+            rtb=getattr(self.args, 'rtb', False), diversity_spectrum=True,
+            max_modes=max(50, max(search) + 1))
+        reservoir, stiffness = self._read_diversity_spectrum(base, search, sel_ix)
+        eigenvalues = np.linalg.eigvalsh(stiffness)
+        if eigenvalues[-1] <= 0 or eigenvalues[0] <= 1e-8 * eigenvalues[-1]:
+            raise ValueError("initial beta reservoir contains unstable or near-zero internal modes")
+        self._enm_reservoir_modes = reservoir.copy()
+        self._enm_basis_modes = reservoir[[search.index(i) for i in nm_parsed]].copy()
+        self._enm_basis_ref_pos_nm = self._curr_pos_nm.copy()
+        print(f"{self.console.PGM_NAM}Beta reservoir initialized: {len(search)} directions; "
+              f"active modes {nm_parsed}; beta={self.args.subspace_beta}, "
+              f"beta count={self._beta_count()}.")
+
+    def _transport_diversity(self, rep, loop, nm_parsed, search_modes, cnt,
+                             base_name, sel_ix, sel_masses):
+        if self._enm_reservoir_modes is None or self._enm_basis_ref_pos_nm is None:
+            raise RuntimeError("beta update requires a persisted large reservoir and reference")
+        new_modes, stiffness = self._read_diversity_spectrum(base_name, search_modes, sel_ix)
+        result = harmonize_with_diversity(
+            self._enm_basis_modes, new_modes, self._cntrl_vec[sel_ix],
+            self._enm_basis_ref_pos_nm[sel_ix] * 10.0,
+            self._curr_pos_nm[sel_ix] * 10.0, sel_masses,
+            float(self.args.subspace_alpha), float(self.args.subspace_beta),
+            self._enm_reservoir_modes, stiffness, beta_count=self._beta_count())
+        q = result.transport.q_new
+        excitation = self._excite_control_vector(q, self.energy, sel_masses)
+        self._cntrl_vec = np.zeros((self.n_atoms, 3))
+        self._exc_vel_akma = np.zeros((self.n_atoms, 3))
+        self._cntrl_vec[sel_ix] = q
+        self._exc_vel_akma[sel_ix] = excitation
+        self._enm_basis_modes = result.transport.harmonized_modes.copy()
+        self._enm_reservoir_modes = result.reservoir_modes.copy()
+        self._enm_basis_ref_pos_nm = self._curr_pos_nm.copy()
+        for array, filename in ((self._cntrl_vec, 'cntrl_vector.vec'),
+                                (self._exc_vel_akma, 'excitation.vel')):
+            self.mode_exciter._write_vector(array, filename, self.sys_coor)
+            shutil.copy(filename, f"{filename}.{cnt}")
+        # Full arrays preserve true new-mode coefficients, couplings and signs.
+        np.savez(f"subspace_diversity_{cnt}.npz", schema=np.array(1),
+                 search_mode_labels=search_modes, selected=result.selected,
+                 excluded=result.excluded, coefficients=result.coefficients,
+                 projections=result.projections, transverse=result.transverse,
+                 stiffness=result.stiffness, scores=result.scores,
+                 overlap_active=result.overlap_active,
+                 reservoir_coefficients=result.reservoir_coefficients,
+                 active_coefficients=new_modes.reshape(len(search_modes), -1) @
+                    result.transport.harmonized_modes.reshape(len(nm_parsed), -1).T,
+                 modal_stiffness=stiffness,
+                 reservoir_singular_values=result.reservoir_singular_values,
+                 modal_coefficients=result.modal_coefficients)
+        path = "subspace_candidates.csv"
+        fresh = not os.path.exists(path)
+        with open(path, 'a', newline='') as stream:
+            writer = csv.writer(stream)
+            if fresh:
+                writer.writerow(['replica', 'cycle', 'correction', 'tracked_label',
+                                 'projection_Qc', 'transverse', 'stiffness', 'score',
+                                 'overlap_alpha', 'excluded', 'selected', 'coefficient'])
+            coefficients = dict(zip(result.selected, result.coefficients))
+            for j, label in enumerate(search_modes):
+                writer.writerow([rep, loop, cnt, label, result.projections[j],
+                                 result.transverse[j], result.stiffness[j], result.scores[j],
+                                 result.overlap_active[j], j in result.excluded,
+                                 j in result.selected, coefficients.get(j, 0.0)])
+        path = "subspace_diversity.csv"
+        fresh = not os.path.exists(path)
+        with open(path, 'a', newline='') as stream:
+            writer = csv.writer(stream)
+            if fresh:
+                writer.writerow(['replica', 'cycle', 'correction', 'alpha', 'beta',
+                                 'excluded_labels', 'selected_labels', 'coefficients',
+                                 'omega', 'sigma', 'angles_deg', 'deviation_deg',
+                                 'cosine_continuity', 'mixture_stiffness', 'cross_term',
+                                 'modal_participation', 'collectivity'])
+            labels = lambda indices: ';'.join(str(search_modes[i]) for i in indices)
+            values = lambda array: ';'.join(f'{x:.12g}' for x in array)
+            writer.writerow([rep, loop, cnt, self.args.subspace_alpha, self.args.subspace_beta,
+                             labels(result.excluded), labels(result.selected),
+                             values(result.coefficients), result.transport.omega,
+                             values(result.transport.singular_values),
+                             values(result.transport.principal_angles_deg), result.deviation_deg,
+                             result.cosine_continuity, result.mixture_stiffness,
+                             result.mixture_cross_term, result.modal_participation, result.collectivity])
+        # Keep the historical overlap filename/columns usable by analysis scripts.
+        path = "subspace_overlap.csv"
+        fresh = not os.path.exists(path)
+        with open(path, 'a', newline='') as stream:
+            writer = csv.writer(stream)
+            if fresh:
+                writer.writerow(['replica', 'cycle', 'correction', 'm', 'M', 'active_modes',
+                                 'search_modes', 'omega', 'sigma', 'angles_deg', 'alpha'])
+            writer.writerow([rep, loop, cnt, len(nm_parsed), len(search_modes),
+                             ';'.join(map(str, nm_parsed)), ';'.join(map(str, search_modes)),
+                             result.transport.omega, values(result.transport.singular_values),
+                             values(result.transport.principal_angles_deg), self.args.subspace_alpha])
+        print(f"{self.console.PGM_NAM}Beta transport at cycle {loop}: "
+              f"alpha={self.args.subspace_alpha}, beta={self.args.subspace_beta}, "
+              f"selected tracked labels={labels(result.selected)}, "
+              f"deviation={result.deviation_deg:.3f} deg, "
+              f"cos(Qnew,Qc)={result.cosine_continuity:.6f}.")
 
     def _get_subspace_search_modes(self, nm_parsed: List[int]) -> List[int]:
-        """Return the larger ENM search space M used for subspace tracking.
+        """
+        Return the larger ENM search space M used for subspace tracking.
 
-        ``-nm/--modes`` defines the active subspace m.  The optional
-        ``--subspace-search-modes`` argument defines a larger search space M.
-        If the option is absent, M defaults to m for backward compatibility.
+        ``-nm/--modes`` defines the active subspace m. The optional
+        ``--subspace-search-modes`` defines the search space M ⊇ m; when
+        absent, M = m.
+
+        Args:
+            nm_parsed (list[int]): Active mode numbers (dimension m).
+
+        Returns:
+            list[int]: Search-space mode numbers (dimension M ≥ m).
+
+        Raises:
+            ValueError: If the list is malformed, has duplicates, is smaller
+                than ``nm_parsed``, or does not contain every active mode
+                (normally caught earlier by the CLI parser).
         """
         raw = getattr(self.args, "subspace_search_modes", None)
         if raw is None or str(raw).strip() == "":
-            search_modes = list(nm_parsed)
-        else:
-            try:
-                search_modes = [int(x.strip()) for x in str(raw).split(",") if x.strip()]
-            except ValueError as exc:
-                raise ValueError(
-                    "--subspace-search-modes must be a comma-separated list of integers"
-                ) from exc
+            return list(nm_parsed)
+
+        try:
+            search_modes = [int(x.strip()) for x in str(raw).split(",") if x.strip()]
+        except ValueError as exc:
+            raise ValueError(
+                "--subspace-search-modes must be a comma-separated list of integers"
+            ) from exc
 
         if len(search_modes) < len(nm_parsed):
             raise ValueError(
@@ -887,18 +1239,44 @@ class SimulationRunner:
     def _transport_q_through_enm_subspace(self, rep: int, loop: int,
                                           nm_parsed: List[int],
                                           search_modes: List[int],
-                                          cnt: int,
-                                          base_name: str,
+                                          cnt: int, base_name: str,
                                           sel_ix: np.ndarray,
                                           sel_masses: np.ndarray) -> None:
-        """Track U_m inside V_M, harmonize it, and transport Q coherently.
-
-        ``nm_parsed`` defines the active dimension m, whereas ``search_modes``
-        defines the new ENM search space M (M >= m).
         """
+        Track U_m inside V_M, harmonize it, and transport Q_corr.
+
+        Reads the recomputed search modes V_M, calls
+        ``harmonize_and_transport`` (Kabsch alignment, SVD of the overlap
+        S = U_m^T V_M, Procrustes harmonization, projection of Q_corr onto
+        V_harm, α-mixing), updates the in-memory excitation state, archives
+        Q_final, promotes V_harm to the new active subspace, and appends the
+        diagnostics ``subspace_overlap.csv`` and
+        ``subspace_matching_coefficients.csv``.
+
+        Reached only after a true angular correction, so the current
+        ``self._cntrl_vec`` is Q_corr.
+
+        Args:
+            rep (int): Replica number (logging/diagnostics only).
+            loop (int): Current cycle number.
+            nm_parsed (list[int]): Active mode numbers (dimension m).
+            search_modes (list[int]): Search-space mode numbers (dimension M ≥ m).
+            cnt (int): Correction counter (already incremented for this correction).
+            base_name (str): Base name of the ENM run holding the V_M mode files.
+            sel_ix (np.ndarray): System indices of the excitation atoms.
+            sel_masses (np.ndarray): Masses of the excitation atoms (amu).
+
+        Raises:
+            RuntimeError: If the search-space atom count does not match ``sel_ix``.
+            ValueError: If ``--subspace-alpha`` is outside [0, 1].
+        """
+        if self._diversity_enabled():
+            self._transport_diversity(rep, loop, nm_parsed, search_modes, cnt,
+                                      base_name, sel_ix, sel_masses)
+            return
         if self._enm_basis_modes is None or self._enm_basis_ref_pos_nm is None:
-            # Restart compatibility: establish the previous active subspace U_m
-            # at the current structure if no persisted basis is available.
+            # Restart compatibility: establish U_m at the current structure
+            # when no persisted basis is available.
             self._initialize_enm_subspace(nm_parsed, sel_ix)
 
         new_modes = self._read_enm_basis(
@@ -913,9 +1291,7 @@ class SimulationRunner:
         q_old_sel = self._cntrl_vec[sel_ix]
         alpha = float(getattr(self.args, 'subspace_alpha', 1.0))
         if not 0.0 <= alpha <= 1.0:
-            raise ValueError(
-                f"--subspace-alpha must be between 0 and 1; got {alpha}"
-            )
+            raise ValueError(f"--subspace-alpha must be between 0 and 1; got {alpha}")
 
         result = harmonize_and_transport(
             old_modes=self._enm_basis_modes,
@@ -931,7 +1307,7 @@ class SimulationRunner:
         q_full[sel_ix] = result.q_new
         self._cntrl_vec = q_full
 
-        exc_sel = self.mode_exciter.excite(result.q_new, self.energy, sel_masses)
+        exc_sel = self._excite_control_vector(result.q_new, self.energy, sel_masses)
         exc_full = np.zeros((self.n_atoms, 3))
         exc_full[sel_ix] = exc_sel
         self._exc_vel_akma = exc_full
@@ -939,17 +1315,16 @@ class SimulationRunner:
         self.mode_exciter._write_vector(q_full, "cntrl_vector.vec", self.sys_coor)
         self.mode_exciter._write_vector(exc_full, "excitation.vel", self.sys_coor)
 
-        # This routine is reached only after a true RMS + angular correction.
-        # Archive Qfinal (after harmonization), never the intermediate Qcorr.
+        # Archive Q_final (never the intermediate Q_corr)
         shutil.copy("cntrl_vector.vec", f"cntrl_vector.vec.{cnt}")
         shutil.copy("excitation.vel", f"excitation.vel.{cnt}")
 
-        # The best-matching harmonized m-dimensional subspace becomes U_m
-        # for the next adaptation step, while the MD system remains unchanged.
+        # The harmonized m-dimensional subspace becomes U_m for the next
+        # correction; the MD system is unchanged.
         self._enm_basis_modes = result.harmonized_modes.copy()
         self._enm_basis_ref_pos_nm = self._curr_pos_nm.copy()
 
-        # Quantitative diagnostics for m -> M subspace tracking.
+        # Diagnostics for m -> M subspace tracking
         diag = "subspace_overlap.csv"
         new_file = not os.path.exists(diag)
         with open(diag, "a", newline="") as fh:
@@ -970,7 +1345,7 @@ class SimulationRunner:
                 alpha
             ])
 
-        # Coefficients of the M search modes in the m matched directions.
+        # Coefficients of the M search modes in the m matched directions
         coeff_diag = "subspace_matching_coefficients.csv"
         coeff_new_file = not os.path.exists(coeff_diag)
         with open(coeff_diag, "a", newline="") as fh:
@@ -994,27 +1369,43 @@ class SimulationRunner:
             f"sigma_min={result.singular_values.min():.4f}, alpha={alpha:.3f}."
         )
 
-    def _recompute_enm_modes(self, rep: int, loop: int,
-                     nm_parsed: List[int], cnt: int) -> None:
-        """Recompute ENM modes using either the random or harmonized method.
-    
-        ``--recalc-method random`` preserves the historical aMDeNM behaviour:
-        recompute only the active modes and generate a new random combination.
-    
-        ``--recalc-method harmonized`` recomputes the optional larger search
-        space M and transports Q coherently through the harmonized subspace.
+    # ------------------------------------------------------------------ #
+    # ENM recalculation                                                   #
+    # ------------------------------------------------------------------ #
+
+    def _recompute_enm_modes(self, rep: int, loop: int, nm_parsed: List[int], cnt: int) -> None:
+        """
+        Recompute ENM modes from the current structure and update Q.
+
+        Two methods, selected by ``--recalc-method``:
+
+          - ``random`` (default, 3.4.0 behavior): recompute the active modes
+            and draw a new random unit-vector combination of them
+            (``_generate_new_excitation_vector``).
+          - ``harmonized``: recompute the search space M ⊇ m and transport
+            Q_corr through the harmonized subspace
+            (``_transport_q_through_enm_subspace``).
+
+        Both honor ``--rtb`` in the ENM diagonalization. A temporary PDB of the
+        current structure (``step_{loop}.pdb``) is kept as a trace.
+
+        Args:
+            rep (int): Replica number (logging only).
+            loop (int): Current simulation cycle number.
+            nm_parsed (list[int]): Active mode numbers.
+            cnt (int): Current correction counter.
+
+        Note:
+            On failure the ``random`` method falls back to the standard
+            direction correction; the ``harmonized`` method keeps Q_corr
+            (already computed by the caller) and archives it.
         """
         console = ConsoleConfig()
         now = time.strftime("%H:%M:%S")
-        method = getattr(self.args, 'recalc_method', 'random')
-    
-        if method not in ('random', 'harmonized'):
-            raise ValueError(
-                f"Unknown recalculation method {method!r}; "
-                "expected 'random' or 'harmonized'."
-            )
-    
-        if method == 'harmonized':
+        harmonized = self._is_harmonized()
+        method = 'harmonized' if harmonized else 'random'
+
+        if harmonized:
             modes_to_compute = self._get_subspace_search_modes(nm_parsed)
             print(
                 f"{self.console.PGM_NAM}{now} {self.console.EXT}Replica {rep}{self.console.STD}: "
@@ -1024,25 +1415,18 @@ class SimulationRunner:
             )
         else:
             modes_to_compute = list(nm_parsed)
-            print(
-                f"{self.console.PGM_NAM}{now} {self.console.EXT}Replica {rep}{self.console.STD}: "
-                f"recomputing ENM modes at step {console.EXT}{loop}{console.STD} "
-                f"[method=random; active modes={nm_parsed}]..."
-            )
-    
-        current_pos_ang = self._curr_pos_nm * 10.0
+            print(f"{self.console.PGM_NAM}{now} {self.console.EXT}Replica {rep}{self.console.STD}: "
+                  f"recomputing ENM modes at step {console.EXT}{loop}{console.STD} "
+                  f"[method=random; active modes={nm_parsed}]...")
+
+        # Write the current positions to a PDB trace of the structure used
+        current_pos_ang = self._curr_pos_nm * 10.0   # nm to Å
         temp_pdb = f"step_{loop}.pdb"
-    
-        u_temp = mda.Universe(
-            self.psffile,
-            current_pos_ang[np.newaxis, :, :],
-            format="MEMORY"
-        )
-        u_temp.atoms.write(temp_pdb)
-    
+        make_reference_universe(self.psffile, current_pos_ang).atoms.write(temp_pdb)
+
         enm_calc = ENMCalculator(self.console)
         base_name = os.path.splitext(os.path.basename(temp_pdb))[0]
-    
+
         try:
             enm_calc.compute_enm(
                 positions_ang=current_pos_ang,
@@ -1050,189 +1434,125 @@ class SimulationRunner:
                 nm_type=self.args.model.lower(),
                 nm_parsed=modes_to_compute,
                 input_dir=os.getcwd(),
-                psffile=self.psffile
+                psffile=self.psffile,
+                rtb=getattr(self.args, 'rtb', False),
+                **({"diversity_spectrum": True,
+                    "max_modes": max(50, max(modes_to_compute) + 1)}
+                   if self._diversity_enabled() else {})
             )
-    
-            if method == 'random':
-                self._generate_new_excitation_vector(
-                    rep, loop, nm_parsed, os.getcwd(), cnt, base_name
-                )
-                # The newly generated Q starts a new adaptive reference window.
-                self._correc_ref_pos_nm = self._curr_pos_nm.copy()
-                self._align_ref_pos_nm = self._curr_pos_nm.copy()
-                print(
-                    f"{console.PGM_NAM}ENM recomputation + random mode "
-                    f"recombination completed for "
-                    f"{console.EXT}Replica {rep}{console.STD}.\n"
-                )
-            else:
-                sel_type_sub = self.args.selection
-                if self.args.model.lower() == 'ca':
-                    sel_type_sub += " and name CA"
-                else:
-                    sel_type_sub += " and not name H*"
-                sel_sub = self._ref_universe.select_atoms(sel_type_sub)
-    
+
+            if harmonized:
+                sel_sub = self._enm_selection_atoms()
                 self._transport_q_through_enm_subspace(
                     rep, loop, nm_parsed, modes_to_compute, cnt, base_name,
                     sel_sub.ix, sel_sub.masses
                 )
-                print(
-                    f"{console.PGM_NAM}ENM recomputation + harmonized m/M "
-                    f"subspace transport completed for "
-                    f"{console.EXT}Replica {rep}{console.STD}.\n"
-                )
-    
+                print(f"{console.PGM_NAM}ENM recomputation + harmonized m/M subspace "
+                      f"transport completed for {console.EXT}Replica {rep}{console.STD}.\n")
+            else:
+                self._generate_new_excitation_vector(rep, loop, nm_parsed, os.getcwd(), cnt, base_name)
+                print(f"{console.PGM_NAM}ENM recomputation completed for "
+                      f"{console.EXT}Replica {rep}{console.STD}.\n")
+
         except Exception as e:
-            print(
-                f"{self.console.PGM_ERR}ENM recomputation failed "
-                f"[method={method}]: "
-                f"{self.console.ERR}{e}{self.console.STD}"
-            )
-            # For harmonized recalculation, Q has already passed through
-            # the original aMDeNM direction-correction step before entering
-            # _recompute_enm_modes().  If ENM recomputation fails, preserve
-            # that Qcorr and its correction references; do not correct twice.
-            #
-            # For the historical random method, retain the original fallback.
-            if method == 'random':
-                _u_fb = make_reference_universe(
-                    self.psffile, self._curr_pos_nm * 10.0
-                )
-                sel_type_fb = self.args.selection
-                if self.args.model.lower() == 'ca':
-                    sel_type_fb += " and name CA"
-                else:
-                    sel_type_fb += " and not name H*"
-                _sel_fb = _u_fb.atoms.select_atoms(sel_type_fb)
+            if self._diversity_enabled():
+                raise RuntimeError("beta ENM update failed; refusing to erase reservoir memory") from e
+            print(f"{self.console.PGM_ERR}ENM recomputation failed [method={method}]: "
+                  f"{self.console.ERR}{e}{self.console.STD}")
+            if harmonized:
+                # Q_corr was already produced by the angular test: keep it, do
+                # not correct twice, and archive it so that every true correction
+                # leaves exactly one archived vector.
+                for src in ("cntrl_vector.vec", "excitation.vel"):
+                    if os.path.exists(src):
+                        shutil.copy(src, f"{src}.{cnt}")
+            else:
+                # Fall back to standard direction correction
+                _sel_fb = self._enm_selection_atoms()
                 self._correct_excitation_direction(
                     rep, loop, self._cntrl_vec, cnt,
                     _sel_fb.ix, _sel_fb.masses
                 )
-                del _u_fb, _sel_fb
             return
 
-        # Keep the temporary PDB as a trace of the structure used for adaptation.
-
-    def _generate_new_excitation_vector(
-            self,
-            rep: int,
-            loop: int,
-            nm_parsed: List[int],
-            rep_dir: str,
-            cnt: int,
-            base_name: str
-        ):
+    def _generate_new_excitation_vector(self, rep: int, loop: int, nm_parsed: List[int],
+                                        rep_dir: str, cnt: int, base_name: str) -> None:
         """
-        Generate a new excitation direction after ENM recomputation using the
-        historical aMDeNM random recombination method.
+        Build a new excitation vector from recomputed ENM mode files (random method).
 
-        ENM mode files can contain all protein atoms while the active ENM
-        selection can be a reduced subset (for example C-alpha atoms).
-        _read_enm_basis() performs the required extraction before the random
-        recombination.
+        Reads the mode vectors for the excitation atoms, combines them with a
+        random unit vector, normalises the result, and writes the new control
+        vector (``cntrl_vector.vec``) and excitation velocity
+        (``excitation.vel``) as full-system arrays. Updates the in-memory
+        state (``_cntrl_vec``, ``_exc_vel_akma``) and archives the previous
+        vector files.
+
+        Args:
+            rep (int): Replica number (logging only).
+            loop (int): Current simulation cycle (logging only).
+            nm_parsed (list[int]): Mode numbers to combine (e.g. [7, 8, 9]).
+            rep_dir (str): Absolute path to the replica working directory.
+            cnt (int): Current correction counter, used to archive old vector files.
+            base_name (str): Base name of the temporary PDB used for the ENM
+                recomputation; the ENM output folder is ``{base_name}_enm``.
+
+        Raises:
+            FileNotFoundError: If a mode file is missing.
+            RuntimeError: If the combined vector has zero norm.
+
+        Note:
+            The combined vector is built from the *written mode vector files*,
+            which are already in full Cartesian space whether or not the ENM
+            used RTB (see ``ENMCalculator.compute_enm``).
         """
-        print(
-            "..:pyAdMD> Generating new random factors "
-            "for ENM recombination."
-        )
+        console = ConsoleConfig()
+        print(f"{console.PGM_NAM}Generating new random factors for ENM recombination.")
 
-        sel_type_full = self.args.selection
-        if self.args.model.lower() == "ca":
-            sel_type_full += " and name CA"
-        elif self.args.model.lower() == "heavy":
-            sel_type_full += " and not name H*"
+        enm_dir = os.path.join(rep_dir, f"{base_name}_enm")
 
-        sel_atoms = self._ref_universe.select_atoms(sel_type_full)
-        sel_ix = sel_atoms.ix
+        # Excitation atoms and their mode vectors
+        sel_atoms  = self._enm_selection_atoms()
+        sel_ix     = sel_atoms.ix
+        sel_masses = sel_atoms.masses
+        basis = self._read_enm_basis(base_name, nm_parsed, rep_dir, sel_ix=sel_ix)
 
-        if len(sel_ix) == 0:
-            raise RuntimeError(
-                f"ENM selection '{sel_type_full}' contains no atoms."
-            )
-
+        # Generate random unit-vector coefficients (N-dimensional hypersphere)
         n_modes = len(nm_parsed)
         factors = np.random.normal(size=n_modes)
-        factor_norm = np.linalg.norm(factors)
-        if factor_norm < 1.0e-15:
-            raise RuntimeError(
-                "Random ENM recombination produced a zero coefficient vector."
-            )
-        factors /= factor_norm
-
-        basis = self._read_enm_basis(
-            base_name,
-            nm_parsed,
-            rep_dir,
-            sel_ix=sel_ix
-        )
-
-        if basis.shape[0] != n_modes:
-            raise RuntimeError(
-                "Unexpected number of ENM modes read: "
-                f"expected {n_modes}, got {basis.shape[0]}."
-            )
-        if basis.shape[1] != len(sel_ix):
-            raise RuntimeError(
-                "ENM basis/selection size mismatch: "
-                f"basis has {basis.shape[1]} atoms, "
-                f"selection has {len(sel_ix)} atoms."
-            )
+        factors = factors / np.linalg.norm(factors)
 
         comb_vec = np.tensordot(factors, basis, axes=(0, 0))
         comb_norm = np.linalg.norm(comb_vec)
         if comb_norm < 1.0e-15:
-            raise RuntimeError(
-                "Random ENM recombination produced a zero excitation vector."
-            )
+            raise RuntimeError("Random ENM recombination produced a zero excitation vector.")
         comb_vec /= comb_norm
 
-        # Generate excitation velocity on the reduced ENM selection,
-        # using the same interface as the rest of SimulationRunner.
-        sel_masses = sel_atoms.masses
-        exc_sel = self.mode_exciter.excite(
-            comb_vec,
-            self.energy,
-            sel_masses
-        )
+        # Rename previous excitation vector files
+        if os.path.exists("excitation.vel"):
+            shutil.copy("excitation.vel", f"excitation.vel.{cnt}")
+        if os.path.exists("cntrl_vector.vec"):
+            shutil.copy("cntrl_vector.vec", f"cntrl_vector.vec.{cnt}")
 
-        # Map both the control vector and excitation velocity
-        # back onto the full system.
-        self._cntrl_vec = np.zeros((self.n_atoms, 3), dtype=float)
+        # Map the new control vector to the full system and write it
+        self._cntrl_vec = np.zeros((self.n_atoms, 3))
         self._cntrl_vec[sel_ix] = comb_vec
+        self.mode_exciter._write_vector(self._cntrl_vec, "cntrl_vector.vec", self.sys_coor)
 
-        self._exc_vel_akma = np.zeros((self.n_atoms, 3), dtype=float)
-        self._exc_vel_akma[sel_ix] = exc_sel
+        # Compute excitation velocity (AKMA units)
+        exc_vec_sel = self._excite_control_vector(comb_vec, self.energy, sel_masses)
+        exc_vec_full = np.zeros((self.n_atoms, 3))
+        exc_vec_full[sel_ix] = exc_vec_sel
+        self._exc_vel_akma = exc_vec_full.copy()
+        self.mode_exciter._write_vector(exc_vec_full, "excitation.vel", self.sys_coor)
 
-        self.mode_exciter._write_vector(
-            self._cntrl_vec,
-            "cntrl_vector.vec",
-            self.sys_coor
-        )
-        self.mode_exciter._write_vector(
-            self._exc_vel_akma,
-            "excitation.vel",
-            self.sys_coor
-        )
-
-        csv_file = os.path.join(rep_dir, "recalc_factors.csv")
-        write_header = not os.path.exists(csv_file)
-
-        with open(csv_file, "a") as fh:
-            if write_header:
-                fh.write("replica,cycle,correction,modes,factors\n")
-
-            modes_str = ";".join(str(x) for x in nm_parsed)
-            factors_str = ";".join(f"{x:.8f}" for x in factors)
-            fh.write(
-                f"{rep},{loop},{cnt},{modes_str},{factors_str}\n"
-            )
-
-        print(
-            "..:pyAdMD> Random ENM recombination completed: "
-            f"{n_modes} modes, {len(sel_ix)} selected atoms."
-        )
-
+        # Save the combination factors to a CSV file
+        factors_csv = os.path.join(enm_dir, f"recalc_factors_{cnt}.csv")
+        with open(factors_csv, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['Mode', 'Factor'])
+            for mode_num, factor in zip(nm_parsed, factors):
+                writer.writerow([mode_num, factor])
+        print(f"{console.PGM_NAM}New excitation vector written; factors saved to {console.EXT}{factors_csv}{console.STD}.")
 
     def _correct_excitation_direction(self, rep: int, loop: int,
                                       cntrl_vec: np.ndarray, cnt: int,
@@ -1245,7 +1565,7 @@ class SimulationRunner:
         aligns it to the reference, and projects the resulting displacement onto the current
         control vector Q. If the cosine of the angle between the displacement and Q falls
         below the adaptive threshold (cos_alpha), the excitation direction is replaced by
-        the normalized displacement vector and the energy injection is re-applied.
+        the normalized displacement vector (Q_corr) and the energy injection is re-applied.
 
         This is the core aMDeNM adaptive correction step: it steers the excitation along
         the direction the protein is actually moving, rather than persisting with the
@@ -1261,10 +1581,14 @@ class SimulationRunner:
 
         Returns:
             cnt (int): Updated correction counter.
+
+        Note:
+            In harmonized mode the previous vectors are not archived here:
+            only Q_final is archived, after the subspace transport.
         """
         n_atoms = self.sys_coor.atoms.n_atoms
 
-        # Compute the average structure of the last excitation using sel_type atoms only.
+        # Compute the average structure of the last excitation using the selected atoms only.
         # Averaging two consecutive frames reduces single-step noise before alignment.
         avg_sel_nm  = (self._curr_pos_nm[sel_ix] + self._prev_pos_nm[sel_ix]) / 2.0
         avg_full_nm = self._curr_pos_nm.copy()
@@ -1279,6 +1603,11 @@ class SimulationRunner:
 
         # Mass-weighted displacement (unnormalised, selection-subset)
         diff_sub = ((aligned_avg_ang - ref_positions_ang).T * np.sqrt(sel_masses)).T
+        if self._diversity_enabled():
+            # The aligned displacement lives in the previous correction frame.
+            # Return it to the current MD frame before mixing or injecting it.
+            rotation = kabsch_rotation(avg_sel_ang, ref_positions_ang, sel_masses)
+            diff_sub = diff_sub @ rotation.T
 
         # Full-system vector for dot-product with the full-system cntrl_vec
         diff = np.zeros((n_atoms, 3))
@@ -1302,12 +1631,12 @@ class SimulationRunner:
         if dotp <= self.cos_alpha:
             # Advance the RMS-gate reference
             self._correc_ref_pos_nm = self._curr_pos_nm.copy()
-            
-            # Preserve historical archival behaviour outside harmonized mode.
-            # In harmonized mode, only Qfinal is archived after Q transport.
-            if not (getattr(self.args, 'recalc', False) and getattr(self.args, 'recalc_method', 'random') == 'harmonized'):
+
+            # Archive previous disk files for traceability (harmonized mode
+            # archives only Q_final, after the subspace transport)
+            if not self._is_harmonized():
                 if os.path.exists("excitation.vel"):
-                    shutil.copy("excitation.vel", f"excitation.vel.{cnt}")
+                    shutil.copy("excitation.vel",   f"excitation.vel.{cnt}")
                 if os.path.exists("cntrl_vector.vec"):
                     shutil.copy("cntrl_vector.vec", f"cntrl_vector.vec.{cnt}")
 
@@ -1319,7 +1648,7 @@ class SimulationRunner:
                   f"(cosα={dotp:.3f}, cnt={cnt}).")
 
             # Compute new excitation velocity
-            exc_vec_sub  = self.mode_exciter.excite(diff_sub, self.energy, sel_masses)
+            exc_vec_sub  = self._excite_control_vector(diff_sub, self.energy, sel_masses)
             exc_vec_full = np.zeros((n_atoms, 3))
             exc_vec_full[sel_ix] = exc_vec_sub
             self.mode_exciter._write_vector(exc_vec_full, "excitation.vel", self.sys_coor)

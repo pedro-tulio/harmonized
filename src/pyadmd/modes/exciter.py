@@ -56,7 +56,9 @@ class ModeExciter:
             base_name (str): Base filename stem used to resolve ENM output file paths
                 (e.g. ``"system"`` → ``inputs/system_enm/system_ca_mode_7.xyz``).
                 Replaces the former ``coorfile`` parameter.
-            mda_U (mda.Universe): MDAnalysis Universe for reference structure atom count.
+            mda_U (mda.Universe): MDAnalysis Universe for the reference structure.
+                No longer used to determine atom count (see ``natom`` below);
+                kept for call-site/signature compatibility.
             seed (int): Random seed for the initial-coordinate draw used to start the
                 repulsion algorithm (only relevant when ``P != 2N``, since the
                 ``P == 2N`` cross-polytope path is already deterministic). Fixing this
@@ -66,12 +68,17 @@ class ModeExciter:
 
         Returns:
             numpy.ndarray: Combined mode vectors, shape (P, natom, 3), where natom is
-                the number of protein atoms. Each row is a normalized linear combination
-                of the input mode vectors, suitable for use in replica simulations.
+                the atom count of the loaded mode vector files themselves (protein-only,
+                or protein+nucleic acid for a system built with nucleic acid residues
+                included -- see ``ENMCalculator.compute_enm``). Each row is a normalized
+                linear combination of the input mode vectors, suitable for use in
+                replica simulations.
 
         Raises:
             FileNotFoundError: If mode vector files cannot be located.
-            ValueError: If mode vectors have incompatible dimensions.
+            ValueError: If mode vectors have incompatible dimensions, or if a
+                loaded mode vector's flattened length is not a multiple of 3
+                (malformed mode file).
 
         Note:
             The algorithm uses QR orthonormalization to create a stable orthonormal basis,
@@ -80,14 +87,6 @@ class ModeExciter:
             physical Cartesian space.
         """
         N = len(nm_parsed)
-        ###################################################################################################
-        ###################################################################################################
-        ####################### CHANGED TO INCORPORATE THE ZINC ON THE NORMAL MODES #######################
-        ###################################################################################################
-        natom = mda_U.atoms.select_atoms("protein").n_atoms
-        ###################################################################################################
-        ###################################################################################################
-        ###################################################################################################
 
         # Load mode vectors and flatten to (N, natom*3)
         mode_vectors = []
@@ -106,6 +105,19 @@ class ModeExciter:
         # Shape: (N, natom*3)
         mode_matrix = np.array(mode_vectors)
 
+        # natom is derived from the loaded mode vectors themselves, rather
+        # than a separately hardcoded protein-only atom count that silently
+        # drifts out of sync whenever the ENM's own atom selection changes
+        # (e.g. ENMCalculator.compute_enm's "protein or nucleic" selection
+        # for nucleic-acid-containing systems). This is the single source
+        # of truth for what the ENM was actually built on.
+        if mode_matrix.shape[1] % 3 != 0:
+            raise ValueError(
+                f"Mode vector flattened length ({mode_matrix.shape[1]}) is not a "
+                "multiple of 3 -- malformed mode file(s)."
+            )
+        natom = mode_matrix.shape[1] // 3
+
         # Orthonormalise the mode basis via QR decomposition.
         Q, _ = np.linalg.qr(mode_matrix.T)
         Q = Q.T  # (N, natom*3)
@@ -116,6 +128,11 @@ class ModeExciter:
         if P == 2 * N:
             # Cross-polytope vertices: already maximally separated, skip repulsion
             coords = np.vstack((np.eye(N), -np.eye(N)))
+        elif N == 1:
+            # The unit sphere in one dimension consists of just two signs.
+            coords = np.ones((P, 1))
+            coords[P // 2:] = -1.0
+            np.random.default_rng(seed).shuffle(coords, axis=0)
         else:
             # Seeded RNG: makes the starting configuration (and therefore the
             # converged repulsion result) reproducible across runs with the
@@ -133,7 +150,9 @@ class ModeExciter:
                 # Pairwise differences between all point pairs: (P, P, N)
                 diff = coords[:, np.newaxis, :] - coords[np.newaxis, :, :]
                 dist = np.linalg.norm(diff, axis=2)
-                dist += np.eye(P) * 1e-6    # Small diagonal offset avoids self-repulsion singularity
+                # Self-interactions are zero. Infinity avoids exponent overflow
+                # on the diagonal for large active spaces.
+                np.fill_diagonal(dist, np.inf)
 
                 # Coulomb-like repulsion force: F ∝ 1/r^(N-1) (generalised Thomson problem)
                 force = 1.0 / (dist ** (N - 1))
@@ -243,6 +262,7 @@ class ModeExciter:
             IndexError: If combined_vectors contains fewer replicas than specified.
         """
         output_folder = f"{cwd}/rep-struct-list"
+        os.makedirs(output_folder, exist_ok=True)
         for rep in range(replicas):
             comb_vec = combined_vectors[rep]
             self._write_vector(comb_vec, f"{output_folder}/rep{rep+1}_vector.vec", mda_U)

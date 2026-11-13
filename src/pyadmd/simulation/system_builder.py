@@ -37,13 +37,62 @@ class OpenMMSystemBuilder:
 
     # CHARMM36m parameter files to load from charmm_toppar/
     PARAM_FILES = [
+        'toppar_water_ions.str',
+        'toppar_ions_won.str',
+        'toppar_dum_noble_gases.str',
+        'toppar_all36_synthetic_polymer_patch.str',
+        'toppar_all36_synthetic_polymer.str',
+        'toppar_all36_prot_retinol.str',
+        'toppar_all36_prot_na_combined.str',
+        'toppar_all36_prot_modify_res.str',
+        'toppar_all36_prot_model.str',
+        'toppar_all36_prot_heme.str',
+        'toppar_all36_prot_fluoro_alkanes.str',
+        'toppar_all36_prot_c36m_d_aminoacids.str',
+        'toppar_all36_prot_arg0.str',
+        'toppar_all36_polymer_solvent.str',
+        'toppar_all36_nano_lig_patch.str',
+        'toppar_all36_nano_lig.str',
+        'toppar_all36_na_rna_modified.str',
+        'toppar_all36_na_nad_ppi.str',
+        'toppar_all36_moreions.str',
+        'toppar_all36_lipid_yeast.str',
+        'toppar_all36_lipid_tag.str',
+        'toppar_all36_lipid_sphingo.str',
+        'toppar_all36_lipid_prot.str',
+        'toppar_all36_lipid_oxidized.str',
+        'toppar_all36_lipid_mycobacterial.str',
+        'toppar_all36_lipid_model.str',
+        'toppar_all36_lipid_miscellaneous.str',
+        'toppar_all36_lipid_lps.str',
+        'toppar_all36_lipid_lnp.str',
+        'toppar_all36_lipid_inositol.str',
+        'toppar_all36_lipid_hmmm.str',
+        'toppar_all36_lipid_ether.str',
+        'toppar_all36_lipid_detergent.str',
+        'toppar_all36_lipid_dag.str',
+        'toppar_all36_lipid_cholesterol.str',
+        'toppar_all36_lipid_cardiolipin.str',
+        'toppar_all36_lipid_bacterial.str',
+        'toppar_all36_lipid_archaeal.str',
+        'toppar_all36_label_spin.str',
+        'toppar_all36_label_fluorophore.str',
+        'toppar_all36_carb_imlab.str',
+        'toppar_all36_carb_glycopeptide.str',
+        'toppar_all36_carb_glycolipid.str',
+        'top_interface.rtf',
+        'top_all36_prot.rtf',
+        'top_all36_na.rtf',
+        'top_all36_lipid.rtf',
+        'top_all36_cgenff.rtf',
+        'top_all36_carb.rtf',
+        'par_interface.prm',
         'par_all36m_prot.prm',
         'par_all36_na.prm',
-        'par_all36_carb.prm',
         'par_all36_lipid.prm',
         'par_all36_cgenff.prm',
-        'par_interface.prm',
-        'toppar_water_ions.str',
+        'par_all36_carb.prm',
+        'cam.str',
     ]
 
     def __init__(self, console: ConsoleConfig) -> None:
@@ -88,7 +137,7 @@ class OpenMMSystemBuilder:
                 for f in self.PARAM_FILES
                 if os.path.exists(os.path.join(toppar_dir, f))]
 
-    def build(self, psf_file: str, toppar_dir: str, temperature: float = 300.0,
+    def build(self, psf_file: str, toppar_dir: str, temperature: float = 303.15,
               pressure: float = 1.01325, str_box: Optional[Dict[str, Any]] = None) -> Tuple[app.CharmmPsfFile, mm.System, str]:
         """
         Build OpenMM system from PSF and CHARMM parameters.
@@ -96,7 +145,7 @@ class OpenMMSystemBuilder:
         Args:
             psf_file (str): Path to the PSF topology file.
             toppar_dir (str): Directory containing CHARMM36m parameter files.
-            temperature (float): Simulation temperature in K (default: 300.0).
+            temperature (float): Simulation temperature in K (default: 303.15).
             pressure (float): Target pressure in bar (default: 1.01325).
             str_box (dict, optional): Dictionary returned by NAMDInputReader.parse_str_box().
                 When provided, its triclinic basis vectors (in nm) are passed to psf.setBox()
@@ -142,67 +191,12 @@ class OpenMMSystemBuilder:
         system = psf.createSystem(
             params,
             nonbondedMethod=app.PME,
-            nonbondedCutoff=1.2 * unit.nanometer,
-            switchDistance=1.0 * unit.nanometer,
+            nonbondedCutoff=1.0 * unit.nanometer,
+            switchDistance=0.8 * unit.nanometer,
             constraints=app.HBonds,
             rigidWater=True,
             ewaldErrorTolerance=0.0005,
         )
-
-        # DAVID - Zn coordination distance restraints
-        # Equivalent to CHARMM:
-        # RESD KVAL 120.0 RVAL 2.1 1.0  ZN-ligand
-        #
-        # OpenMM HarmonicBondForce:
-        # E = 0.5 * k * (r-r0)^2
-
-        zn_restraints = mm.HarmonicBondForce()
-
-        r0 = 2.1 * unit.angstrom
-        k  = 120.0 * unit.kilocalorie_per_mole / unit.angstrom**2
-
-        zn_index = 6855
-
-        ligand_indices = [
-            1730,   # PROA 111 GLN OE1
-            1758,   # PROA 113 HIS NE2
-            2141,   # PROA 138 GLU OE1
-            4470,   # PROA 285 HIS NE2
-        ]
-
-        for ligand_index in ligand_indices:
-            zn_restraints.addBond(
-                zn_index,
-                ligand_index,
-                r0,
-                k
-            )
-
-        system.addForce(zn_restraints)
-
-        print(
-            "Added Zn coordination restraints: "
-            f"Zn={zn_index}, ligands={ligand_indices}, "
-            "r0=2.1 A, k=120 kcal/mol/A^2"
-        )
-
-        for i, force in enumerate(system.getForces()):
-             print(i, force.__class__.__name__)
-
-        for i, force in enumerate(system.getForces()):
-            if isinstance(force, mm.HarmonicBondForce):
-                print("HarmonicBondForce", i, "nbonds =", force.getNumBonds())
-
-                for j in range(force.getNumBonds()):
-                    a1, a2, length, kk = force.getBondParameters(j)
-
-                    if a1 == 6855 or a2 == 6855:
-                        print(
-                            "Zn restraint:",
-                            a1, a2,
-                            length,
-                            kk
-                        )     
 
         # Assign force groups for per-term energy decomposition.
         # Group assignments (NAMD-like naming convention):
