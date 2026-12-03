@@ -6,13 +6,7 @@ NMA-based RMSF/DCCM computed from the harmonic approximation.
 This is distinct from ``pyadmd.analysis.analyzer.Analyzer``, which computes
 RMSF/DCCM post-hoc from an actual MD trajectory; the functions here predict
 the same quantities directly from the Hessian eigenspectrum, with no
-simulation required. Faithfully ported from the standalone ``enm.py``
-script's ``compute_collectivity``/``write_collectivity``/
-``plot_mode_contributions``/``plot_atomic_fluctuations``/
-``plot_residue_cross_correlation``, preserving their original indexing and
-eigenvalue-array conventions exactly (mode index/label semantics and the
-mixed filtered-modes/raw-eigenvalues usage in RMSF and DCCM are both
-intentional in the original and are not altered here).
+simulation required. All spectral arrays share the physical column order.
 """
 
 import csv
@@ -27,8 +21,10 @@ import openmm as mm
 from openmm import app, unit
 import cupy as cp
 
+from pyadmd.enm.spectrum import ANGULAR_PS_TO_WAVENUMBER
 from pyadmd.console import ConsoleConfig
 from pyadmd.enm.calculator import convert_hetatm_to_atom
+from pyadmd.enm.spectrum import MODE_NUMBERING, excitation_mask
 
 # Ignore warnings
 import warnings
@@ -40,15 +36,8 @@ class ENMAnalyzer:
     Analytical structural predictions derived directly from a completed
     ENM/NMA normal-mode calculation.
 
-    Mode selection throughout this class uses raw 0-based column indices
-    into the filtered ``modes``/``frequencies`` arrays returned by
-    ``ENMCalculator.compute_normal_modes`` (rigid-body modes already
-    excluded), via a ``start_mode`` parameter -- matching the standalone
-    ``enm.py`` script's own convention exactly. ``write_collectivity``
-    and the ``-w`` mode vector/trajectory writer additionally label each
-    mode in filenames/CSV rows as ``array index + 1`` (also matching the
-    original script), so the *label* seen by the user is 1 more than the
-    raw array index used internally.
+    Internal indices refer to the ordered spectrum. User-visible physical
+    mode numbers are those indices plus one.
 
     Attributes:
         console (ConsoleConfig): Console configuration object for formatted output.
@@ -57,7 +46,7 @@ class ENMAnalyzer:
     # Boltzmann constant in kcal/(mol*K)
     _KB_KCAL_MOL_K: float = 0.0019872041
     # Internal angular-frequency units -> cm-1
-    _FREQ_TO_CM1: float = 108.58
+    _FREQ_TO_CM1: float = ANGULAR_PS_TO_WAVENUMBER
 
     def __init__(self, console: ConsoleConfig) -> None:
         """
@@ -94,9 +83,9 @@ class ENMAnalyzer:
         Write per-mode collectivity to a CSV file.
 
         Args:
-            frequencies (np.ndarray): Filtered mode frequencies from
+            frequencies (np.ndarray): Spectrally ordered mode frequencies from
                 ``ENMCalculator.compute_normal_modes``.
-            modes (np.ndarray): Filtered, matching mode eigenvectors,
+            modes (np.ndarray): Spectrally ordered mode eigenvectors,
                 shape (3N, M).
             system (openmm.System): Source of particle masses, used to
                 mass-weight each mode vector before computing collectivity.
@@ -114,7 +103,7 @@ class ENMAnalyzer:
         with open(output_file, 'w', newline='') as csvfile:
             writer = csv.writer(csvfile)
             writer.writerow(['Mode', 'Frequency (cm-1)', 'Collectivity'])
-            for i in range(6, min(6 + n_modes, modes.shape[1])):
+            for i in np.flatnonzero(np.isfinite(frequencies[6:]) & (frequencies[6:] > 0))[:n_modes] + 6:
                 mw_mode = modes[:, i] * inv_sqrt_m
                 mw_mode = mw_mode / np.linalg.norm(mw_mode)
                 freq_cm = frequencies[i] * self._FREQ_TO_CM1
@@ -140,24 +129,24 @@ class ENMAnalyzer:
             eigenvalues (np.ndarray): The raw (unfiltered) eigenvalue
                 array -- the third value returned by
                 ``ENMCalculator.compute_normal_modes`` -- from which the
-                first 6 (rigid-body) entries are stripped internally.
+                admissible entries are selected by their physical columns.
             output_file (str, optional): Path to save the figure. If None,
                 displays interactively.
             n_modes (int): Number of non-rigid modes to plot. Default: 10.
         """
-        non_rigid_evals = eigenvalues[6:]
-        variances = 1.0 / (np.abs(non_rigid_evals) + 1e-10)
+        eligible = np.flatnonzero(excitation_mask(eigenvalues))
+        variances = 1.0 / eigenvalues[eligible]
         proportion_variance = variances / np.sum(variances)
         cumulative_variance = np.cumsum(proportion_variance[:n_modes]) * 100
 
         plt.figure(figsize=(12, 6))
 
-        modes_indices = np.arange(1, n_modes + 1)
+        modes_indices = eligible[:n_modes] + 1
 
         plt.subplot(1, 2, 1)
         plt.bar(modes_indices, proportion_variance[:n_modes] * 100, alpha=0.7, color='skyblue')
         plt.title('Proportion of Variance by Mode')
-        plt.xlabel('Mode Index (excluding rigid-body modes)')
+        plt.xlabel('Physical Mode Number')
         plt.ylabel('Proportion of Variance (%)')
         plt.xticks(modes_indices)
         plt.grid(True, linestyle='--', alpha=0.7)
@@ -166,7 +155,7 @@ class ENMAnalyzer:
         plt.plot(modes_indices, cumulative_variance, 'o-', linewidth=2,
                 markersize=8, color='#1f77b4')
         plt.title('Cumulative Proportion of Variance')
-        plt.xlabel('Mode Index (excluding rigid-body modes)')
+        plt.xlabel('Physical Mode Number')
         plt.ylabel('Cumulative Variance (%)')
         plt.xticks(modes_indices)
         plt.ylim(0, 100)
@@ -206,10 +195,7 @@ class ENMAnalyzer:
             RMSF_i = sqrt( (kB*T/m_i) * sum_k  u_i^(k)^2 / eigenvalue_k )
 
         where ``u_i^(k)`` is the mass-weighted eigenvector component of
-        atom i in mode k. As in the original standalone implementation,
-        the mode shape comes from the filtered ``modes`` array while its
-        weight comes from the raw ``eigenvalues`` array, both indexed by
-        the same loop index.
+        atom i in mode k. Each weight and vector share the physical column.
 
         Distinct from ``pyadmd.analysis.analyzer.Analyzer``'s RMSF, which
         is computed post-hoc from an actual MD trajectory.
@@ -219,7 +205,7 @@ class ENMAnalyzer:
             eigenvalues (np.ndarray): The raw (unfiltered) eigenvalue
                 array -- the third value returned by
                 ``ENMCalculator.compute_normal_modes``.
-            modes (np.ndarray): Filtered mode eigenvectors.
+            modes (np.ndarray): Spectrally ordered mode eigenvectors.
             topology (openmm.app.Topology): Used to map atoms to residues
                 for the plot; the returned array remains per-atom.
             output_file (str, optional): Path to save the plot. If None,
@@ -243,9 +229,8 @@ class ENMAnalyzer:
                            for i in range(n_particles)])
 
         rmsf_atom = np.zeros(n_particles)
-        for mode_idx in range(start_mode, start_mode + n_modes):
-            if abs(eigenvalues[mode_idx]) < 1e-10:
-                continue
+        eligible = np.flatnonzero(excitation_mask(eigenvalues))
+        for mode_idx in eligible[eligible >= start_mode][:n_modes]:
             mode_vector = modes[:, mode_idx].reshape(n_particles, 3)
             omega_sq = eigenvalues[mode_idx]
             rmsf_atom += (self._KB_KCAL_MOL_K * temperature / omega_sq) * np.sum(mode_vector ** 2, axis=1) / masses
@@ -307,11 +292,8 @@ class ENMAnalyzer:
         ``C = (kB*T/eigenvalue_k) * U U^T`` (mass-weighted eigenvector
         outer product), then aggregated to residue level via ``R^T C R``,
         where ``R`` is the atom-to-residue assignment matrix, and finally
-        normalized to a Pearson correlation coefficient in [-1, 1]. As in
-        ``compute_rmsf_from_modes``, mode shape comes from the filtered
-        ``modes`` array while its weight comes from the raw ``eigenvalues``
-        array, both indexed by the same loop index (matching the original
-        standalone implementation).
+        normalized to a Pearson correlation coefficient in [-1, 1].
+        Each weight and vector share the physical column.
 
         Distinct from ``pyadmd.analysis.analyzer.Analyzer``'s DCCM, which
         is computed post-hoc from an actual MD trajectory.
@@ -321,7 +303,7 @@ class ENMAnalyzer:
             eigenvalues (np.ndarray): The raw (unfiltered) eigenvalue
                 array -- the third value returned by
                 ``ENMCalculator.compute_normal_modes``.
-            modes (np.ndarray): Filtered mode eigenvectors.
+            modes (np.ndarray): Spectrally ordered mode eigenvectors.
             topology (openmm.app.Topology): Used to map atoms to residues.
             output_file (str, optional): Path to save the figure (and the
                 raw matrix as a sibling ``.npy`` file). If None, displays
@@ -352,7 +334,8 @@ class ENMAnalyzer:
         R = np.zeros((n_particles, n_residues))
         R[np.arange(n_particles), atom_to_residue] = 1.0
 
-        mode_range = range(start_mode, start_mode + n_modes)
+        eligible = np.flatnonzero(excitation_mask(eigenvalues))
+        mode_range = eligible[eligible >= start_mode][:n_modes]
         correlation_matrix = None
         if use_gpu:
             try:
@@ -384,8 +367,6 @@ class ENMAnalyzer:
 
         correlation_matrix = np.zeros((n_residues, n_residues))
         for mode_idx in mode_range:
-            if abs(eigenvalues[mode_idx]) < 1e-10:
-                continue
             mode_vector = modes[:, mode_idx].reshape(n_particles, 3)
             weighted_vectors = mode_vector * mass_factor[:, np.newaxis]
             factor = self._KB_KCAL_MOL_K * temperature / eigenvalues[mode_idx]
@@ -407,8 +388,6 @@ class ENMAnalyzer:
             correlation_matrix_gpu = cp.zeros((n_residues, n_residues))
 
             for mode_idx in mode_range:
-                if abs(eigenvalues[mode_idx]) < 1e-10:
-                    continue
                 mode_vector = cp.array(modes[:, mode_idx].reshape(n_particles, 3))
                 weighted_vectors = mode_vector * mass_factor_gpu[:, cp.newaxis]
                 factor = self._KB_KCAL_MOL_K * temperature / eigenvalues[mode_idx]
@@ -514,8 +493,8 @@ class ENMAnalyzer:
         Locate the three files a completed ENM run leaves behind inside
         ``output_folder``:
 
-          * ``*_modes.npy``                                     -- filtered eigenvector matrix
-          * ``*_frequencies.npy``                                -- filtered frequency array
+          * ``*_modes.npy``                                     -- ordered eigenvector matrix
+          * ``*_frequencies.npy``                                -- ordered frequency array
           * ``*_ca_structure.pdb`` or ``*_heavy_structure.pdb``  -- reduced-resolution structure
 
         Args:
@@ -620,10 +599,17 @@ class ENMAnalyzer:
         print(f"{self.console.PGM_NAM}  Structure   : {self.console.EXT}"
               f"{os.path.basename(pdb_file)}{self.console.STD}")
 
+        numbering_file = modes_file[:-len('_modes.npy')] + '_mode_numbering.txt'
+        if not os.path.isfile(numbering_file):
+            raise ValueError("Saved ENM arrays have no verified physical mode numbering")
+        with open(numbering_file) as stream:
+            if stream.read().strip() != MODE_NUMBERING:
+                raise ValueError("Unsupported ENM mode numbering")
+
         modes       = np.load(modes_file)
         frequencies = np.load(freq_file).ravel()
 
-        if modes.ndim != 2:
+        if modes.ndim != 2 or frequencies.size != modes.shape[1]:
             raise ValueError(f"Unexpected modes array shape {modes.shape}; expected (3N, M).")
 
         n_stored = modes.shape[1]
@@ -632,7 +618,7 @@ class ENMAnalyzer:
               f"{self.console.STD}  |  Atoms: {self.console.EXT}{n_atoms}{self.console.STD}")
 
         rigid_body   = [m for m in mode_numbers if 1 <= m <= 6]
-        out_of_range = [m for m in mode_numbers if m > n_stored]
+        out_of_range = [m for m in mode_numbers if not 1 <= m <= n_stored]
         valid_modes  = [m for m in mode_numbers if m not in out_of_range]
 
         if rigid_body:
@@ -717,7 +703,7 @@ class ENMAnalyzer:
             topology (openmm.app.Topology): Reduced-structure topology.
             positions (openmm.unit.Quantity): Equilibrium positions.
             modes (np.ndarray): Filtered mode eigenvectors, shape (3N, M).
-            mode_idx (int): 0-based filtered array column index for this mode.
+            mode_idx (int): 0-based spectral column index for this mode.
             nm (int): 1-based mode label (used only for filename/logging).
             output_prefix (str): Filename prefix (without ``_mode_{nm}...`` suffix).
             n_particles (int): Number of particles in ``system``.

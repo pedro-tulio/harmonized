@@ -1,0 +1,3 @@
+include LICENSE README.md README_RELEASE.md CHANGELOG_DERIVED.md INSTALLATION.md VALIDATION_REPORT.md NOTE_TO_ORIGINAL_AUTHOR.md PROVENANCE.md FILE_MANIFEST.tsv
+recursive-include tests *.py
+recursive-include tutorial *.py

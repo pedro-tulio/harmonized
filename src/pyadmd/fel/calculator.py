@@ -23,7 +23,7 @@ from openmm import app, unit, XmlSerializer
 from pyadmd.io.namd import NAMDInputReader
 from pyadmd.io.openmm_restart import OpenMMRestartReader
 from pyadmd.io.state import SystemState, load_reference_state
-from pyadmd.io.dcd import _count_dcd_frames
+from pyadmd.io.dcd import _count_dcd_frames, replica_dcd_inputs, replica_dcd_segments
 from pyadmd.modes.projection import get_projection_setup, compute_mode_projections_df
 from pyadmd.simulation.engine import OpenMMSimulationEngine
 from pyadmd.simulation.system_builder import OpenMMSystemBuilder
@@ -56,9 +56,9 @@ def _merge_replica_dcds(console, cwd: str, replicas: int, psffile: str) -> mda.U
     """
     dcd_files = []
     for rep in range(1, replicas + 1):
-        dcd = f"{cwd}/rep{rep}/rep{rep}.dcd"
-        if os.path.exists(dcd):
-            dcd_files.append(dcd)
+        segments = replica_dcd_inputs(f"{cwd}/rep{rep}", rep)
+        if segments:
+            dcd_files.extend(segments)
         else:
             print(f"{console.PGM_WRN}DCD not found for {console.WRN} replica {rep}{console.STD}, skipping.")
     if not dcd_files:
@@ -433,9 +433,7 @@ class FreeEnergyCalculator:
         """
         total = 0
         for rep in range(1, self.replicas + 1):
-            dcd = f"{self.cwd}/rep{rep}/rep{rep}.dcd"
-            if os.path.exists(dcd):
-                total += _count_dcd_frames(dcd)
+            total += sum(frames for _, frames, _ in replica_dcd_segments(f"{self.cwd}/rep{rep}", rep))
         return total
 
     # Step 2: GROMOS clustering

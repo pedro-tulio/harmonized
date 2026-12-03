@@ -5,12 +5,16 @@ import os
 import shutil
 import sys
 import traceback
+from pathlib import Path
 from typing import Any
 
 import numpy as np
-from openmm import unit
+from openmm import app, unit
 
 from pyadmd.console import ConsoleConfig
+from pyadmd.io.checkpoints import file_digest, latest_checkpoint, verify_checkpoint
+from pyadmd.io.combinations import (inspect_legacy, load_ensemble, plan_replicas,
+                                    publish_ensemble, require_new_ensemble)
 from pyadmd.io.dcd import find_last_completed_cycle
 from pyadmd.io.namd import NAMDInputReader
 from pyadmd.io.openmm_restart import OpenMMRestartReader
@@ -23,11 +27,10 @@ from pyadmd.io.state import (
 )
 from pyadmd.enm.calculator import ENMCalculator
 from pyadmd.enm.analysis import ENMAnalyzer
-from pyadmd.enm.rtb import build_blocks, project_and_diagonalize
+from pyadmd.enm.spectrum import MODE_NUMBERING, excitation_mask
 from pyadmd.modes.exciter import ModeExciter
 from pyadmd.simulation.runner import SimulationRunner
 from pyadmd.fel.calculator import FreeEnergyCalculator, export_cluster
-from pyadmd.analysis.analyzer import Analyzer
 from pyadmd.utils import ensure_charmm_toppar, unzip_file, write_charmm_nm
 
 
@@ -49,11 +52,7 @@ def cmd_run(args: Any, console: ConsoleConfig, cwd: str, input_dir: str,
     """
     print(f"{console.PGM_NAM}{console.TLE}Setup and run aMDeNM simulations{console.STD}\n")
 
-    # Ensure inputs/ exists and the bundled CHARMM toppar archive is present
-    # before any file is copied into it or unzipped from it.
-    ensure_charmm_toppar(input_dir)
 
-    # Common required files
     psffile = args.psffile
     pdbfile = args.pdbfile
     modefile = None
@@ -64,7 +63,6 @@ def cmd_run(args: Any, console: ConsoleConfig, cwd: str, input_dir: str,
     if args.modefile:
         common_files.append(modefile)
 
-    # Engine-specific files
     itype = args.source   # 'NAMD' or 'OPENMM'
 
     if itype == 'NAMD':
@@ -82,17 +80,57 @@ def cmd_run(args: Any, console: ConsoleConfig, cwd: str, input_dir: str,
         if strfile:
             engine_files.append(strfile)
 
-    # Existence check + copy to inputs/ folder
-    for file in common_files + engine_files:
-        if not os.path.isfile(file):
-            print(f"{console.PGM_ERR}File {file.split('/')[-1]} not found.")
-            sys.exit(1)
-        if not os.path.isfile(f"{input_dir}/{file.split('/')[-1]}"):
-            shutil.copy(file, input_dir)
-            print(f"{console.PGM_WRN}File {console.WRN}{file.split('/')[-1]}{console.STD} "
-                  "was copied to inputs folder.")
+    root = Path(cwd)
+    originals = [Path(file) for file in common_files + engine_files]
+    for file in originals:
+        if not file.is_file():
+            raise FileNotFoundError(file)
+    input_hashes = {file.name: file_digest(file) for file in originals}
+    if len(input_hashes) != len(originals):
+        raise ValueError("Input files must have distinct names when archived")
+    modes_requested = [int(s) for s in args.modes.split(",")]
+    generation = {
+        "count": args.replicas, "seed": args.seed, "modes": modes_requested,
+        "model": args.model.lower(), "cutoff": args.cutoff, "rtb": args.rtb,
+        "effective_cutoff_ang": (args.cutoff if args.cutoff is not None else
+                                 {"CA": 15.0, "HEAVY": 12.0}.get(args.model)),
+        "input_sha256": input_hashes,
+        "search_modes": args.subspace_search_modes,
+    }
+    factors = load_ensemble(root, generation)
+    if args.validate_combinations:
+        if factors is None:
+            previous = param_storage.load_parameters()
+            if previous is not None:
+                saved = previous["args"]
+                if (saved.replicas, saved.seed, previous["nm_parsed"], saved.model, getattr(saved, "cutoff", None)) != (
+                        args.replicas, args.seed, modes_requested, args.model, args.cutoff):
+                    raise ValueError("Requested N, seed, modes, model or cutoff differ from legacy parameters")
+            for name, digest in input_hashes.items():
+                archived = Path(input_dir) / name
+                if archived.is_file() and file_digest(archived) != digest:
+                    raise ValueError(f"Legacy input differs from archived copy: {name}")
+            atom_count = app.CharmmPsfFile(psffile).topology.getNumAtoms()
+            hashes = inspect_legacy(root, args.replicas, modes_requested, atom_count)
+            print(json.dumps(hashes, indent=2))
+            print("Legacy vectors inspected read-only; unused vectors have no historical hash.")
+        else:
+            print(f"Verified all {args.replicas} saved combinations.")
+        return
+    if factors is None:
+        # Never prepare again in a directory that already contains a series.
+        if (root / "rep-struct-list").is_dir():
+            inspect_legacy(root, args.replicas, modes_requested)
+        require_new_ensemble(root)
+        for file in originals:
+            archived = Path(input_dir) / file.name
+            if archived.exists() and file_digest(archived) != input_hashes[file.name]:
+                raise ValueError(f"Existing archived input differs: {archived}")
+        ensure_charmm_toppar(input_dir)
+        for file in originals:
+            if not (Path(input_dir) / file.name).is_file():
+                shutil.copy(file, input_dir)
 
-    # Canonicalise paths to inputs/ folder
     psffile = f"{input_dir}/{psffile.split('/')[-1]}"
     pdbfile = f"{input_dir}/{pdbfile.split('/')[-1]}"
     if args.modefile:
@@ -108,11 +146,9 @@ def cmd_run(args: Any, console: ConsoleConfig, cwd: str, input_dir: str,
         if strfile:
             strfile = f"{input_dir}/{strfile.split('/')[-1]}"
 
-    # Build initial SystemState (engine-specific)
     if itype == 'NAMD':
         print(f"{console.PGM_NAM}Reading initial NAMD inputs (one-time conversion)...")
         init_state = NAMDInputReader.read_system(psffile, coorfile, velfile, xscfile)
-        # Rotate to canonical OpenMM box orientation
         a, b, c = init_state.box_vectors_nm
         R = NAMDInputReader.align_box_to_x(a, b, c)
         init_state.positions_nm     = (R @ init_state.positions_nm.T).T
@@ -125,40 +161,26 @@ def cmd_run(args: Any, console: ConsoleConfig, cwd: str, input_dir: str,
         print(f"{console.PGM_NAM}Reading OpenMM restart file: "
               f"{console.EXT}{rstfile.split('/')[-1]}{console.STD}...")
         init_state = OpenMMRestartReader.read_state(rstfile)
-        # (align_box_to_x rotation already applied inside read_state)
 
-    # Reference positions in Å (used for ENM, sys_coor, reference state)
     init_pos_ang = init_state.positions_nm * 10.0   # nm → Å
 
-    # Build reference Universe (topology + real positions, engine-agnostic)
     sys_coor = make_reference_universe(psffile, init_pos_ang)
-    sys_mass = sys_coor.atoms.masses          # System atomic mass
-    n_atoms  = sys_coor.atoms.n_atoms         # System number of atoms
+    sys_mass = sys_coor.atoms.masses
+    n_atoms  = sys_coor.atoms.n_atoms
     sel_mass = sys_coor.atoms.select_atoms(args.selection).masses
 
-    # Save reference positions, box, and velocities for downstream subcommands
-    save_reference_state(input_dir, init_pos_ang, init_state.box_vectors_nm,
-                          init_state.velocities_nm_ps)
-    print(f"{console.PGM_NAM}Reference state saved to "
-          f"{console.EXT}inputs/init_reference_*.npy{console.STD}.")
-
-    # Store parameters
     nm_type  = args.model.lower()
     modes    = args.modes
     nm_parsed = [int(s) for s in modes.split(',')]
     energy   = args.energy
     sim_time = args.time
-    replicas = args.replicas
     use_rtb  = getattr(args, 'rtb', False)
 
-    # Derive base_name for ENM output directory naming.
-    # NAMD: coorfile prefix; OPENMM: rstfile prefix.
     if itype == 'NAMD':
         base_name = os.path.splitext(os.path.basename(coorfile))[0]
     else:
         base_name = os.path.splitext(os.path.basename(rstfile))[0]
 
-    # Store in args for SimulationRunner access
     if args.no_correc:
         n_steps = 1000  # Standard MDeNM: 1000 MD steps per cycle (2 fs/step → 2.0 ps/cycle)
     else:
@@ -166,55 +188,67 @@ def cmd_run(args: Any, console: ConsoleConfig, cwd: str, input_dir: str,
     args.n_steps = n_steps
     end_loop = int(sim_time / (n_steps * 0.002))
 
-    # Request enough columns for the initial active-mode files. Preserve the
-    # historical solver request when all labels already fit in its default.
-    enm_options = {"max_modes": max(nm_parsed) + 1} if max(nm_parsed) >= 50 else {}
-    # Compute / write normal mode vectors
-    if nm_type == "ca":
-        print(f"\n{console.PGM_NAM}{console.HGH}Computing {console.EXT}Cα ENM"
-              f"{console.STD}{console.HGH} and writing normal mode vectors "
-              f"{console.EXT}{modes}{console.STD}.")
-        enm_calculator.compute_enm(init_pos_ang, base_name, nm_type,
-                                   nm_parsed, input_dir, psffile, rtb=use_rtb, **enm_options)
-    elif nm_type == "heavy":
-        print(f"\n{console.PGM_NAM}{console.HGH}Computing {console.EXT}Heavy atoms ENM"
-              f"{console.STD}{console.HGH} and writing normal mode vectors "
-              f"{console.EXT}{modes}{console.STD}.")
-        enm_calculator.compute_enm(init_pos_ang, base_name, nm_type,
-                                   nm_parsed, input_dir, psffile, rtb=use_rtb, **enm_options)
-    elif nm_type == "charmm":
-        print(f"\n{console.PGM_NAM}Writing {console.EXT}CHARMM{console.STD} "
-              f"normal mode vectors {console.EXT}{modes}{console.STD}.")
-        write_charmm_nm(modes, psffile, modefile, cwd)
+    enm_labels = nm_parsed
+    if (getattr(args, "recalc_method", "random") == "harmonized"
+            and getattr(args, "subspace_search_modes", None)):
+        enm_labels = [int(label) for label in args.subspace_search_modes.split(',') if label.strip()]
 
-    # Extract NAMD topology and parameters files
-    unzip_file(f"{input_dir}/charmm_toppar.zip", input_dir)
+    if args.model != "CHARMM":
+        args.mode_numbering = MODE_NUMBERING
+    jobs = plan_replicas(root, args.run_replicas, end_loop)
+    ignored = {"run_replicas", "validate_combinations"}
+    run_parameters = {k: v for k, v in vars(args).items() if k not in ignored}
+    if factors is None:
+        save_reference_state(input_dir, init_pos_ang, init_state.box_vectors_nm,
+                             init_state.velocities_nm_ps)
+        if nm_type == "charmm":
+            write_charmm_nm(modes, psffile, modefile, cwd)
+        else:
+            enm_calculator.compute_enm(init_pos_ang, base_name, nm_type, enm_labels,
+                                       input_dir, psffile, cutoff=args.cutoff, rtb=use_rtb)
+        unzip_file(f"{input_dir}/charmm_toppar.zip", input_dir)
+        mode_selection = "segid PRO*" if nm_type == "charmm" else "protein or nucleic"
+        mode_indices = sys_coor.select_atoms(mode_selection).ix
+        mode_paths = [(Path(input_dir) / f"mode_nm{label}.crd" if nm_type == "charmm" else
+                       Path(input_dir) / f"{base_name}_enm/{base_name}_{nm_type}_mode_{label}.xyz")
+                      for label in enm_labels]
+        generation.update(atom_indices=mode_indices.tolist(), atom_count=n_atoms, masses_da=sys_mass.tolist(),
+                          source=itype, numbering=getattr(args, "mode_numbering", None),
+                          initial_run_parameters=run_parameters)
+        dependencies = [Path(input_dir) / name for name in input_hashes]
+        dependencies += mode_paths + sorted(Path(input_dir).glob("init_reference_*.npy"))
+        factors = publish_ensemble(root, mode_exciter, sys_coor, generation, init_pos_ang,
+                                   dependencies, base_name)
+        param_storage.save_parameters(args, factors, nm_parsed, end_loop, cwd)
+    else:
+        previous = param_storage.load_parameters()
+        if previous is None:
+            if any(path.is_dir() and path.name[3:].isdigit() for path in root.glob("rep*")):
+                raise ValueError("Missing run parameters for an existing replica")
+            # Recover an interruption between publishing the ensemble and writing params.
+            load_ensemble(root, {**generation, "initial_run_parameters": run_parameters})
+        elif {k: v for k, v in vars(previous["args"]).items() if k not in ignored} != run_parameters:
+            raise ValueError("Run parameters differ from the saved series; use restart or append for continuations")
+        mode_selection = "segid PRO*" if nm_type == "charmm" else "protein or nucleic"
+        load_ensemble(root, {**generation, "atom_indices": sys_coor.select_atoms(mode_selection).ix.tolist(),
+                             "atom_count": n_atoms, "masses_da": sys_mass.tolist(), "source": itype})
+        if previous is None:
+            param_storage.save_parameters(args, factors, nm_parsed, end_loop, cwd)
+    if not jobs:
+        return
 
-    # Generate mode combinations
-    print(f"\n{console.PGM_NAM}Generating {console.EXT}{replicas}{console.STD} uniformly "
-          f"distributed combinations of modes {console.EXT}{modes}{console.STD} "
-          f"(seed={console.EXT}{args.seed}{console.STD}).")
-    factors = mode_exciter.generate_factors(
-        replicas, len(nm_parsed), cwd, nm_parsed, nm_type, base_name, sys_coor,
-        seed=args.seed,
-    )
-    mode_exciter.combine_modes(replicas, factors, cwd, sys_coor)
-
-    # Save parameters for potential restart/append
-    param_storage.save_parameters(args, factors, nm_parsed, end_loop, cwd)
-
-    # Initialize and run SimulationRunner
     sim_runner = SimulationRunner(
         console, args, cwd, input_dir, psffile, pdbfile, coorfile, velfile,
         xscfile, strfile, sys_coor, n_atoms, sys_mass, sel_mass, energy,
         mode_exciter, init_state=init_state,
     )
-    for rep in range(1, replicas + 1):
-        sim_runner.run_simulation(rep, 0, end_loop)
+    for rep, start in jobs:
+        sim_runner.run_simulation(rep, start, end_loop)
+        os.chdir(cwd)
 
 
 def cmd_restart(console: ConsoleConfig, mode_exciter: ModeExciter,
-                 param_storage: ParameterStorage) -> None:
+                param_storage: ParameterStorage) -> None:
     """
     Implements ``pyadmd restart``: resume any replicas that have not yet
     reached their target cycle count.
@@ -226,16 +260,22 @@ def cmd_restart(console: ConsoleConfig, mode_exciter: ModeExciter,
     """
     print(f"{console.PGM_NAM}{console.TLE}Restart unfinished pyAdMD simulation{console.STD}\n")
 
-    # Load parameters
     params = param_storage.load_parameters()
     if params is None:
         sys.exit(1)
 
     args      = params['args']
+    if (args.model.upper() in ('CA', 'HEAVY')
+            and getattr(args, 'mode_numbering', None) != MODE_NUMBERING):
+        raise ValueError("Saved ENM run has no verified physical mode numbering; start a fresh run")
     end_loop  = params['end_loop']
     cwd       = params['cwd']
 
-    # Reconstruct file paths from stored args
+    managed_ensemble = load_ensemble(Path(cwd), {
+        "count": args.replicas, "modes": params["nm_parsed"], "seed": args.seed,
+        "model": args.model.lower(), "cutoff": getattr(args, "cutoff", None),
+    }) is not None
+
     input_dir = f"{cwd}/inputs"
     itype     = getattr(args, 'source', 'NAMD').upper()
 
@@ -255,23 +295,19 @@ def cmd_restart(console: ConsoleConfig, mode_exciter: ModeExciter,
         strfile  = (f"{input_dir}/{args.strfile.split('/')[-1]}"
                     if getattr(args, 'strfile', None) else None)
 
-    # Get parameters from loaded args
     energy    = args.energy
     selection = args.selection
     replicas  = args.replicas
 
-    # Rebuild initial SystemState from saved reference state if
-    # available (avoids re-reading engine-specific files on restart).
     try:
         ref_positions_ang, ref_box_nm, ref_vel_nm_ps = load_reference_state(input_dir)
         init_state = SystemState(
             positions_nm     = ref_positions_ang * 0.1,
-            velocities_nm_ps = ref_vel_nm_ps,   # may still be None (older run); reassigned per-replica from checkpoint for already-started replicas
+            velocities_nm_ps = ref_vel_nm_ps,
             box_vectors_nm   = ref_box_nm,
         )
         print(f"{console.PGM_NAM}Reference state loaded from saved .npy files.")
     except FileNotFoundError:
-        # Legacy fallback: re-read the original engine-specific files.
         if itype == 'NAMD':
             print(f"{console.PGM_WRN}Reference state not found; "
                   "reading NAMD binary inputs.")
@@ -290,8 +326,6 @@ def cmd_restart(console: ConsoleConfig, mode_exciter: ModeExciter,
                   "reading OpenMM restart file.")
             init_state = OpenMMRestartReader.read_state(rstfile)
 
-    # Fallback to re-reading the original engine-specific input files so that
-    # velocities_nm_ps is populated before any fresh-start replica needs it.
     if init_state.velocities_nm_ps is None:
         print(f"{console.PGM_WRN}Reference state has no velocities; "
               "reading original input files to recover them.")
@@ -312,29 +346,33 @@ def cmd_restart(console: ConsoleConfig, mode_exciter: ModeExciter,
     n_atoms  = sys_coor.atoms.n_atoms
     sel_mass = sys_coor.atoms.select_atoms(selection).masses
 
-    # Initialize the simulation runner
     sim_runner = SimulationRunner(
         console, args, cwd, input_dir, psffile, pdbfile, coorfile, velfile,
         xscfile, strfile, sys_coor, n_atoms, sys_mass, sel_mass, energy,
         mode_exciter, init_state=init_state,
     )
 
-    # Check if any replicas need to be processed
-    replicas_to_process = []
-    for rep in range(1, replicas + 1):
-        rep_dir = f"{cwd}/rep{rep}"
-        if not os.path.exists(rep_dir):
-            replicas_to_process.append(rep)
-        else:
-            last_cycle = find_last_completed_cycle(rep_dir)
-            if last_cycle < end_loop:
+    if managed_ensemble:
+        root = Path(cwd)
+        replicas_to_process = [rep for rep, _ in plan_replicas(
+            root, range(1, replicas + 1), end_loop, resume=True)]
+        # Retain the historical ability to finish an all-replica launch,
+        # while respecting a subset explicitly requested for the first launch.
+        replicas_to_process.extend(rep for rep in args.run_replicas
+                                   if not (root / f"rep{rep}").exists())
+    else:
+        replicas_to_process = []
+        for rep in range(1, replicas + 1):
+            rep_dir = Path(cwd) / f"rep{rep}"
+            if not rep_dir.exists():
+                replicas_to_process.append(rep)
+            elif 0 < find_last_completed_cycle(rep_dir) < end_loop:
                 replicas_to_process.append(rep)
 
     if not replicas_to_process:
         print(f"\n{console.PGM_WRN}All replicas are already completed. No need to restart.")
         return
 
-    # Process replicas that need to be restarted
     for rep in replicas_to_process:
         rep_dir    = f"{cwd}/rep{rep}"
         last_cycle = find_last_completed_cycle(rep_dir)
@@ -375,20 +413,25 @@ def cmd_append(args: Any, console: ConsoleConfig, mode_exciter: ModeExciter,
         sys.exit(1)
 
     args_dict          = params['args']
+    if (args_dict.model.upper() in ('CA', 'HEAVY')
+            and getattr(args_dict, 'mode_numbering', None) != MODE_NUMBERING):
+        raise ValueError("Saved ENM run has no verified physical mode numbering; start a fresh run")
     factors            = params['factors']
     nm_parsed          = params['nm_parsed']
     original_end_loop  = params['end_loop']
     cwd                = params['cwd']
 
-    # Calculate new end loop and update total time
+    managed_ensemble = load_ensemble(Path(cwd), {
+        "count": args_dict.replicas, "modes": nm_parsed, "seed": args_dict.seed,
+        "model": args_dict.model.lower(), "cutoff": getattr(args_dict, "cutoff", None),
+    }) is not None
+
     n_steps           = args_dict.n_steps
     additional_steps  = int(additional_time / (n_steps * 0.002))
     new_end_loop      = original_end_loop + additional_steps
     args_dict.time    = args_dict.time + additional_time
     params['end_loop'] = new_end_loop
-    param_storage.save_parameters(args_dict, factors, nm_parsed, new_end_loop, cwd)
 
-    # Reconstruct file paths
     input_dir = f"{cwd}/inputs"
     itype     = getattr(args_dict, 'source', 'NAMD').upper()
 
@@ -412,7 +455,6 @@ def cmd_append(args: Any, console: ConsoleConfig, mode_exciter: ModeExciter,
     selection = args_dict.selection
     replicas  = args_dict.replicas
 
-    # Rebuild initial SystemState from reference state
     try:
         ref_positions_ang, ref_box_nm, ref_vel_nm_ps = load_reference_state(input_dir)
         init_state = SystemState(
@@ -440,8 +482,6 @@ def cmd_append(args: Any, console: ConsoleConfig, mode_exciter: ModeExciter,
                   "reading OpenMM restart file.")
             init_state = OpenMMRestartReader.read_state(rstfile)
 
-    # Same guard as 'restart': recover velocities from original input
-    # files if the saved reference state consume velocity values.
     if init_state.velocities_nm_ps is None:
         print(f"{console.PGM_WRN}Reference state has no velocities; "
               "reading original input files to recover them.")
@@ -462,14 +502,12 @@ def cmd_append(args: Any, console: ConsoleConfig, mode_exciter: ModeExciter,
     n_atoms  = sys_coor.atoms.n_atoms
     sel_mass = sys_coor.atoms.select_atoms(selection).masses
 
-    # Initialize the simulation runner
     sim_runner = SimulationRunner(
         console, args_dict, cwd, input_dir, psffile, pdbfile, coorfile, velfile,
         xscfile, strfile, sys_coor, n_atoms, sys_mass, sel_mass, energy,
         mode_exciter, init_state=init_state,
     )
 
-    # Check if any replicas need to be extended
     replicas_to_extend = []
     for rep in range(1, replicas + 1):
         rep_dir = f"{cwd}/rep{rep}"
@@ -488,6 +526,13 @@ def cmd_append(args: Any, console: ConsoleConfig, mode_exciter: ModeExciter,
         print(f"{console.PGM_WRN}No replicas to extend. All replicas either "
               "don't exist or haven't completed the original simulation.")
         return
+
+    if managed_ensemble:
+        for rep in replicas_to_extend:
+            bundle = latest_checkpoint(Path(cwd) / f"rep{rep}")
+            if bundle is None or verify_checkpoint(bundle)["cycle"] != original_end_loop:
+                raise ValueError(f"Replica {rep} has no verified checkpoint at the append boundary")
+    param_storage.save_parameters(args_dict, factors, nm_parsed, new_end_loop, cwd)
 
     for rep in replicas_to_extend:
         rep_dir = f"{cwd}/rep{rep}"
@@ -514,6 +559,8 @@ def cmd_analyze(args: Any, console: ConsoleConfig) -> None:
         console: Console configuration for formatted output.
     """
     print(f"{console.PGM_NAM}{console.TLE}Analyze pyAdMD results{console.STD}\n")
+    from pyadmd.analysis.analyzer import Analyzer
+
     analyzer = Analyzer(
         console,
         rough=args.rough,
@@ -534,17 +581,12 @@ def cmd_analyze(args: Any, console: ConsoleConfig) -> None:
 
 
 def cmd_fel(args: Any, console: ConsoleConfig,
-                    param_storage: ParameterStorage) -> None:
+            param_storage: ParameterStorage) -> None:
     """
     Implements ``pyadmd fel``: compute (or extend) the free energy
     landscape from completed aMDeNM replicas, or -- if ``--export-cluster``
     is set -- export a single already-computed cluster's membership (and
     optionally per-member PDBs) instead.
-
-    The export path deliberately runs before ``FreeEnergyCalculator`` is
-    constructed: it only needs the persisted clusters cache and the saved
-    run parameters, not the full calculator's OpenMM System build, which a
-    read-only cluster-inspection operation has no use for.
 
     Args:
         args: Parsed CLI arguments for the ``fel`` subcommand.
@@ -579,11 +621,10 @@ def cmd_clean(console: ConsoleConfig, cwd: str) -> None:
     """
     print(f"{console.PGM_NAM}{console.TLE}Clean previous pyAdMD setup files{console.STD}\n")
 
-    # Removing previous replicas folders
     files = os.listdir(cwd)
     for item in files:
         if item.endswith((".json", "summary.txt", ".out")):
-             os.remove(os.path.join(cwd, item))
+            os.remove(os.path.join(cwd, item))
         if item.startswith(("rep", "analysis", "fel", "tools", "inputs")):
             shutil.rmtree(os.path.join(cwd, item), ignore_errors=True)
 
@@ -599,31 +640,17 @@ def cmd_enm(args: Any, console: ConsoleConfig, enm_calculator: ENMCalculator) ->
     Two mutually exclusive paths:
 
       - ``-w/--write-modes`` set: re-derive vector/trajectory files from a
-        previously completed run's saved arrays, without recomputing the
-        ENM (``ENMAnalyzer.write_modes_from_files``). ``--rtb`` has no
-        effect on this path (no diagonalization is performed here) and a
-        warning is printed if both are given.
-      - Otherwise: run a full ENM computation from ``-i/--input``, save
-        the filtered mode/frequency arrays plus the reduced structure
-        PDB (both written by ``ENMCalculator.create_system``/
-        ``compute_normal_modes``), then delegate to the same
-        ``write_modes_from_files`` path used by ``-w`` for the actual
-        vector/trajectory writing -- so the two paths always agree on
-        file format, and the logic is written once. When ``--rtb`` is
-        set, diagonalization is routed through the RTB block-projection
-        reduction (``pyadmd.enm.rtb``) instead of direct diagonalization
-        of the full Hessian, mirroring ``ENMCalculator.compute_enm``'s
-        own ``rtb`` branch.
+        previously completed run's saved arrays, without recomputing the ENM.
+      - Otherwise: full ENM computation from ``-i/--input``, then the same
+        ``write_modes_from_files`` path used by ``-w``.
 
     Args:
         args: Parsed CLI arguments for the ``enm`` subcommand.
         console: Console configuration for formatted output.
-        enm_calculator: Shared ENMCalculator instance (same one
-            ``cmd_run`` uses for CA/HEAVY mode generation).
+        enm_calculator: Shared ENMCalculator instance.
     """
     analyzer = ENMAnalyzer(console)
 
-    # -w / --write-modes: post-hoc path, no recomputation needed
     if args.write_modes is not None:
         if getattr(args, 'rtb', False):
             print(f"{console.PGM_WRN}--rtb has no effect with -w/--write-modes "
@@ -655,13 +682,9 @@ def cmd_enm(args: Any, console: ConsoleConfig, enm_calculator: ENMCalculator) ->
     output_prefix = os.path.join(output_folder, base_name)
     model_type    = args.model.lower()
     prefix        = "ca" if model_type == "ca" else "heavy"
-    use_rtb       = getattr(args, 'rtb', False)
+    if getattr(args, "rtb", False):
+        raise ValueError("RTB cannot provide exact physical labels of the full Hessian")
 
-    if use_rtb:
-        print(f"{console.PGM_NAM}RTB (Rotations-Translations of Blocks) "
-              f"{console.EXT}enabled{console.STD} (1 residue per block).")
-
-    # System build + Hessian + diagonalization
     try:
         system, topology, positions = enm_calculator.create_system(
             args.input,
@@ -674,28 +697,9 @@ def cmd_enm(args: Any, console: ConsoleConfig, enm_calculator: ENMCalculator) ->
         hessian    = enm_calculator.hessian_enm(system, positions)
         mw_hessian = enm_calculator.mass_weight_hessian(hessian, system)
 
-        if use_rtb:
-            positions_nm = np.array(
-                [[p.x, p.y, p.z] for p in positions.value_in_unit(unit.nanometer)],
-                dtype=np.float64
-            )
-            n_particles = system.getNumParticles()
-            rtb_masses = np.array(
-                [system.getParticleMass(i).value_in_unit(unit.dalton)
-                 for i in range(n_particles)]
-            )
-            rtb_masses[rtb_masses == 0] = 1.0
-
-            blocks = build_blocks(topology)
-            frequencies, modes, eigenvalues = project_and_diagonalize(
-                mw_hessian, positions_nm, rtb_masses, blocks,
-                diagonalize_fn=enm_calculator.compute_normal_modes,
-                n_modes=args.max_modes, use_gpu=not args.no_gpu, console=console,
-            )
-        else:
-            frequencies, modes, eigenvalues = enm_calculator.compute_normal_modes(
-                mw_hessian, n_modes=args.max_modes, use_gpu=not args.no_gpu,
-            )
+        frequencies, modes, eigenvalues = enm_calculator.compute_normal_modes(
+            mw_hessian, n_modes=args.max_modes, use_gpu=not args.no_gpu,
+        )
     except Exception as exc:
         print(f"{console.PGM_ERR}ENM computation failed: {console.ERR}{exc}{console.STD}")
         traceback.print_exc()
@@ -705,10 +709,14 @@ def cmd_enm(args: Any, console: ConsoleConfig, enm_calculator: ENMCalculator) ->
     modes_file = f"{output_prefix}_{prefix}_modes.npy"
     np.save(freq_file, frequencies)
     np.save(modes_file, modes)
+    np.save(f"{output_prefix}_{prefix}_eigenvalues.npy", eigenvalues)
+    with open(f"{output_prefix}_{prefix}_mode_numbering.txt", "w") as stream:
+        stream.write(MODE_NUMBERING + "\n")
     print(f"{console.PGM_NAM}Results saved to "
           f"{console.EXT}{output_prefix}_{prefix}_*.npy{console.STD} files.")
 
-    n_available = len(frequencies)
+    admissible_labels = (np.flatnonzero(excitation_mask(eigenvalues)) + 1).tolist()
+    n_available = len(admissible_labels)
     if n_available == 0:
         print(f"{console.PGM_ERR}No non-rigid modes were computed; nothing further to do.")
         sys.exit(1)
@@ -743,9 +751,7 @@ def cmd_enm(args: Any, console: ConsoleConfig, enm_calculator: ENMCalculator) ->
         print(f"{console.PGM_NAM}Skipping mode vector/trajectory writing "
               "(--no-vec and --no-trj both set).")
     else:
-        # Skip the first 6 trivial ENM modes
-        output_modes = min(args.output_modes, n_available)
-        mode_numbers = list(range(7, output_modes + 7))
+        mode_numbers = admissible_labels[:args.output_modes]
         try:
             analyzer.write_modes_from_files(
                 output_folder=output_folder,

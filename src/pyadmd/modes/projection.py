@@ -229,7 +229,7 @@ def compute_mode_projections_df(psffile: str,
 
     rows: List[Dict[str, float]] = []
     for unit_id, dcd_file in unit_dcd_pairs:
-        if dcd_file is None or not os.path.exists(dcd_file):
+        if not dcd_file or (isinstance(dcd_file, (str, os.PathLike)) and not os.path.exists(dcd_file)):
             continue
         u = mda.Universe(psffile, dcd_file, format="DCD")
         for i, ts in enumerate(u.trajectory):

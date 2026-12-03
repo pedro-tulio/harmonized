@@ -128,11 +128,6 @@ class ModeExciter:
         if P == 2 * N:
             # Cross-polytope vertices: already maximally separated, skip repulsion
             coords = np.vstack((np.eye(N), -np.eye(N)))
-        elif N == 1:
-            # The unit sphere in one dimension consists of just two signs.
-            coords = np.ones((P, 1))
-            coords[P // 2:] = -1.0
-            np.random.default_rng(seed).shuffle(coords, axis=0)
         else:
             # Seeded RNG: makes the starting configuration (and therefore the
             # converged repulsion result) reproducible across runs with the
@@ -150,9 +145,7 @@ class ModeExciter:
                 # Pairwise differences between all point pairs: (P, P, N)
                 diff = coords[:, np.newaxis, :] - coords[np.newaxis, :, :]
                 dist = np.linalg.norm(diff, axis=2)
-                # Self-interactions are zero. Infinity avoids exponent overflow
-                # on the diagonal for large active spaces.
-                np.fill_diagonal(dist, np.inf)
+                dist += np.eye(P) * 1e-6    # Small diagonal offset avoids self-repulsion singularity
 
                 # Coulomb-like repulsion force: F ∝ 1/r^(N-1) (generalised Thomson problem)
                 force = 1.0 / (dist ** (N - 1))
@@ -237,7 +230,8 @@ class ModeExciter:
         print(f"{self.console.PGM_NAM}Combination factors written at {self.console.EXT}{output_folder}/factors.csv{self.console.STD}.")
 
     def combine_modes(self, replicas: int, combined_vectors: np.ndarray,
-                      cwd: str, mda_U: mda.Universe) -> None:
+                      cwd: str, mda_U: mda.Universe, *,
+                      atom_indices: np.ndarray | None = None) -> None:
         """
         Write pre-computed combined mode vectors to disk in NAMD format.
 
@@ -248,11 +242,13 @@ class ModeExciter:
             replicas (int): Number of replicas to process.
             combined_vectors (numpy.ndarray): Array of shape (P, natom, 3) containing
                 normalized combined mode vectors, as returned by generate_factors.
-                P is the number of replicas, natom is the number of protein atoms.
+                P is the number of replicas, natom is the number of mode rows.
             cwd (str): Current working directory path. Output files will be created
                 in {cwd}/rep-struct-list/ directory.
             mda_U (mda.Universe): MDAnalysis Universe containing the system structure,
                 used as reference for writing vector files.
+            atom_indices (np.ndarray, optional): Full-system index of each mode row,
+                in row order. Required for compact vectors.
 
         Returns:
             None
@@ -262,10 +258,12 @@ class ModeExciter:
             IndexError: If combined_vectors contains fewer replicas than specified.
         """
         output_folder = f"{cwd}/rep-struct-list"
-        os.makedirs(output_folder, exist_ok=True)
         for rep in range(replicas):
             comb_vec = combined_vectors[rep]
-            self._write_vector(comb_vec, f"{output_folder}/rep{rep+1}_vector.vec", mda_U)
+            self._write_vector(
+                comb_vec, f"{output_folder}/rep{rep+1}_vector.vec", mda_U,
+                atom_indices=atom_indices,
+            )
 
         print(f"{self.console.PGM_NAM}Combination vectors written at {self.console.EXT}{output_folder}/rep*_vector.vec{self.console.STD}.")
 
@@ -301,35 +299,32 @@ class ModeExciter:
 
         return exc_vec
 
-    def _write_vector(self, xyz: np.ndarray, output_file: str, mda_U: mda.Universe) -> None:
+    def _write_vector(self, xyz: np.ndarray, output_file: str,
+                      mda_U: mda.Universe, *, atom_indices: np.ndarray | None = None) -> None:
+        """Write a full-system NAMDBIN vector, embedding compact rows by index.
+
+        Without atom_indices, xyz must already have one row per system atom.
+        With atom_indices, row i of xyz is written to atom_indices[i] and all
+        other rows are zero. Coordinates use Å, velocities use AKMA units.
         """
-        Write coordinate vector to file in NAMD binary format.
+        xyz = np.asarray(xyz)
+        atoms = mda_U.atoms
+        n_atoms = atoms.n_atoms
 
-        Writes a velocity or displacement vector to a NAMDBIN (.vec) file format
-        compatible with NAMD simulations. The vector is embedded within a full-system
-        coordinate array (with other atoms zeroed out).
+        if atom_indices is None:
+            if xyz.shape != (n_atoms, 3):
+                raise ValueError("Compact vectors require explicit full-system atom indices")
+            vector = xyz
+        else:
+            indices = np.asarray(atom_indices)
+            if (indices.ndim != 1 or not np.issubdtype(indices.dtype, np.integer)
+                    or xyz.shape != (indices.size, 3)):
+                raise ValueError("Expected one integer atom index per vector row")
+            if (np.any(indices < 0) or np.any(indices >= n_atoms)
+                    or np.unique(indices).size != indices.size):
+                raise ValueError("Atom indices must be unique and within the full system")
+            vector = np.zeros((n_atoms, 3), dtype=xyz.dtype)
+            vector[indices] = xyz
 
-        Args:
-            xyz (numpy.ndarray): Coordinate/velocity array to write, shape (n_atoms, 3)
-                or (n_sel, 3) for a subset of atoms. Units should match NAMD conventions
-                (Ångströms for positions, AKMA for velocities).
-            output_file (str): Output file path. File extension typically '.vec'.
-            mda_U (mda.Universe): MDAnalysis Universe object used as a reference for
-                system size and atom information. Must match the total system size
-                if xyz is a subset.
-
-        Returns:
-            None
-
-        Raises:
-            IOError: If the output file cannot be written.
-            ValueError: If xyz dimensions don't match the expected system size.
-        """
-        # Copy the xyz coordinates into the dataframe
-        sys_zeros = mda_U.atoms.select_atoms("all")
-        sys_zeros.positions = np.zeros((mda_U.atoms.n_atoms, 3))
-        vector = np.append(xyz, sys_zeros.positions, axis=0)
-        sys_zeros.positions = vector[:mda_U.atoms.n_atoms]
-
-        # Write the output file
-        sys_zeros.write(output_file, file_format="NAMDBIN")
+        atoms.positions = vector
+        atoms.write(output_file, file_format="NAMDBIN")

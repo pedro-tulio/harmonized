@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyadmd"
-version = "3.7.0"
+version = "3.6.2+harmonise.1"
 description = "Adaptive Molecular Dynamics with Excited Normal Modes (aMDeNM) on OpenMM."
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -38,6 +38,7 @@ dependencies = [
     "numba>=0.61.2",
     "biopython",
     "cupy-cuda12x>=13.6",
+    "rs-dssp>=0.2.1",
 ]
 
 [project.scripts]
@@ -50,4 +51,4 @@ Repository = "https://github.com/pedro-tulio/pyadmd"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pyadmd = ["charmm/wrt-nm.mdu", "charmm/charmm_toppar.zip"]
+pyadmd = ["charmm/wrt-nm.mdu"]

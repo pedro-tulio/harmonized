@@ -1,7 +1,5 @@
 # Adaptive Molecular Dynamics with Python
 
-**Version 3.7.0 — independent active-mode and β-direction counts.**
-
                                     █████████       █████ ██████   ██████ ██████████
                                    ███░░░░░███     ░░███ ░░██████ ██████ ░░███░░░░███
              ████████  █████ ████ ░███    ░███   ███████  ░███░█████░███  ░███   ░░███
@@ -16,14 +14,9 @@
 
 The **Adaptive Molecular Dynamics with Excited Normal Modes (aMDeNM)** method applies a kinetic excitation of normal modes (NMs) to enhance molecular dynamics simulations sampling. This technique consists in injecting additional atomic velocities along uniformily distributed combinations of NM vectors, creating an effective coupling between slow and fast molecular motions. The motions described by preselected directions of low-frequency NMs are dynamically adjusted throughout the simulation. By coupling low-frequency NM excitation with adaptive directional adjustments, aMDeNM facilitates extensive exploration of the energy landscape, overcoming the constraints of fixed, rectilinear displacements and alleviating structural stresses and environmental resistance. Importantly, aMDeNM requires only an initial structure without the need to specify predefined target states, distinguishing it from many biased sampling techniques that rely on predefined target conformations.
 
-[aMDeNM publication](https://pubs.acs.org/doi/10.1021/acs.jctc.6c00398)
+[Original aMDeNM graphical abstract and publication](https://pubs.acs.org/doi/10.1021/acs.jctc.6c00398)
 
 **pyAdMD** is a package designed to fully setup, run, and analyze aMDeNM simulations on a dedicated Python environment. This document provides an overview of the method and documents the package functionalities.
-
-
-This source distribution retains the complete 3.5.0 manual and feature set and integrates the optional β extension directly into the existing modules. No earlier installation, patch, or supplementary documentation is required. Physical force-field normal modes and ENM modes remain alternative sources of excitation directions; ENM recomputation, α harmonization, and β diversification are distinct, configurable operations. The molecular-mechanics potential supplies the MD forces throughout: the ENM supplies directions, not a replacement force field.
-
-The β implementation and associated replica-state and trajectory-output corrections come from the `3.5.0+harmbeta.2.post1` development version used for the PMI campaigns. Version 3.7.0 generalizes the active and supplementary counts while preserving the default of three supplementary directions. System-specific PMI launcher modifications (including its historical system builder, 300 K setting, Zn coordination checks, and reused replica vectors) are not built into the general package; reproducing those campaigns requires those inputs and settings.
 
 * ****
 
@@ -57,6 +50,15 @@ The β implementation and associated replica-state and trajectory-output correct
     - [Procrustes Harmonization](#procrustes-harmonization)
     - [Transport of *Q* and Controlled Mixing](#transport-of-q-and-controlled-mixing)
   - [Optional Transverse Diversification with Beta](#optional-transverse-diversification-with-beta)
+    - [Purpose and relationship to alpha](#purpose-and-relationship-to-alpha)
+    - [Coordinates and alpha-corrected direction](#coordinates-and-alpha-corrected-direction)
+    - [Harmonizing the full reservoir](#harmonizing-the-full-reservoir)
+    - [Effective stiffness and transverse score](#effective-stiffness-and-transverse-score)
+    - [Exclusion, selection, and sign continuity](#exclusion-selection-and-sign-continuity)
+    - [Final mixture and excitation energy](#final-mixture-and-excitation-energy)
+    - [Activation, constraints, and diagnostics](#activation-constraints-and-diagnostics)
+    - [Restart and state](#restart-and-state)
+    - [Invalid mode-count configurations](#invalid-mode-count-configurations)
 - [pyAdMD Applications](#pyadmd-applications)
   - [ENM](#enm)
   - [Physical force-field based normal modes](#physical-force-field-based-normal-modes)
@@ -161,6 +163,8 @@ Protein–nucleic acid complexes (*e.g.* transcription factors, ribonucleoprotei
 
 Each bead is assigned the mass of its representative element (phosphorus for P; carbon for C1′ and C2), following the same "uniform mass by representative atom" convention already used for protein Cα (uniform carbon mass). All beads — protein Cα and nucleic P/C1′/C2 alike — are then connected pairwise by the same distance-cutoff rule described in [Network Construction](#network-construction) below, so a protein–nucleic complex is built as one mixed-resolution network, not two separate ones.
 
+A protein residue missing its Cα is reported by residue and chain. Mode exports preserve original atom rows and write zero components for atoms outside the network. Only representatives receive direct excitation in OpenMM. All other atoms evolve under the atomistic forces.
+
 ### Network Construction
 
 Given a set of $`N`$ interaction sites (Cα atoms or heavy atoms) with equilibrium positions $`\mathbf{r}_i^0`$, the elastic network is constructed by connecting every pair of sites $`i`$ and $`j`$ whose equilibrium distance $`r_{ij}^0 = |\mathbf{r}_i^0 - \mathbf{r}_j^0|`$ falls within a specified **cutoff distance** $`r_c`$:
@@ -168,6 +172,10 @@ Given a set of $`N`$ interaction sites (Cα atoms or heavy atoms) with equilibri
 $$
 r_{ij}^0 \leq r_c
 $$
+
+The native contact interval is **2.9–15 Å for CA** and **2–12 Å for HEAVY** by default. `-c/--cutoff` changes the upper limit in `enm` or `run`. In `run`, the same limit applies to the initial modes, the adaptive reservoir and every recalculation, including after restart. Contacts are rebuilt from the current coordinates. Distances use the supplied coordinates directly, so provide a whole structure in one periodic image.
+
+The alanine launcher `tutorial/alanine_cuda.py` uses a distinct Tirion/PDBMAT protocol with an 8 Å cutoff, positive-distance contacts including those below 2 Å, actual atomic masses, reduced curvature scale 1, and full diagonalization without a diagonal shift.
 
 Typical cutoff values are $`10–15 Å`$ for the Cα model and $`7–12 Å`$ for the heavy-atom model. The cutoff is a key parameter: too small a value yields a disconnected or sparse network that fails to capture long-range coupling, while too large a value over-densifies the network and can wash out functionally relevant fluctuation patterns.
 
@@ -177,7 +185,7 @@ $$
 V = \frac{1}{2} \sum_{i < j} k_{ij} \left(r_{ij} - r_{ij}^0\right)^2
 $$
 
-where $`k_{ij}`$ is the spring constant between sites $`i`$ and $`j`$, $`r_{ij}`$ is the instantaneous distance between them, and $`r_{ij}^0`$ is their equilibrium distance. In the simplest ANM formulation, a **uniform spring constant** $`k_{ij} = k`$ is used for all connected pairs. This is a deliberate simplification: the spring constant encodes the stiffness of the local environment, and setting it uniformly to $`k`$ (with default $`k = 1.0 kcal/mol/Å²`$) means the model's predictions are expressed in units relative to $`k`$. More sophisticated variants assign distance-dependent spring constants (e.g., $`k_{ij} \propto (r_{ij}^0)^{-\alpha}`$), but the uniform model already captures the essential topology of collective motions.
+where $`k_{ij}`$ is the spring constant between sites $`i`$ and $`j`$, $`r_{ij}`$ is the instantaneous distance between them, and $`r_{ij}^0`$ is their equilibrium distance. In the simplest ANM formulation, a **uniform spring constant** $`k_{ij} = k`$ is used for all connected pairs. This is a deliberate simplification: the spring constant encodes the stiffness of the local environment, and setting it uniformly to $`k`$ (with default $`k = 1.0 kJ/mol/nm²`$) means the model's predictions are expressed in units relative to $`k`$. More sophisticated variants assign distance-dependent spring constants (e.g., $`k_{ij} \propto (r_{ij}^0)^{-\alpha}`$), but the uniform model already captures the essential topology of collective motions.
 
 ### The Hessian Matrix
 
@@ -253,17 +261,24 @@ $$
 
 where $`\mathbf{H}^+`$ is the Moore-Penrose pseudo-inverse. This relationship is the foundation for the RMSF and DCCM calculations available via `pyadmd enm` (see [ENM (Standalone Normal Mode Analysis)](#enm-standalone-normal-mode-analysis)).
 
+### Physical ENM mode numbering
+
+Mode `k` is the eigenpair at zero-based column `k - 1` of the full Hessian
+spectrum sorted by ascending eigenvalue. A partial solve returns a prefix of
+that order. Global, near-zero and unstable modes keep their columns and
+cannot be used for excitation. For a ten-site alanine ENM, use active labels
+`11,13,15` and search labels `7–27` to select columns `10,12,14` and `6–26`,
+respectively. The beta spectrum stores the labels and columns separately.
+Archived ENM runs without a verified numbering convention should be retained
+as historical results and reproduced in a new run directory.
+
 ### Rotations-Translations of Blocks (RTB)
 
 Direct diagonalization of the full ENM Hessian becomes the dominant computational cost for large systems, particularly the heavy-atom model. **RTB** trades resolution in the highest-frequency modes for a much smaller diagonalization problem: atoms are grouped into rigid **blocks** (fixed at one residue per block in `pyadmd`), and the mass-weighted Hessian is projected onto the 6-DOF-per-block subspace (3 translations + 3 rotations per block) before diagonalizing. The resulting eigenvectors are projected back to full Cartesian space.
 
-Enabled via the **`--rtb`** flag on both `pyadmd enm` and `pyadmd run` (including any `--recalc` ENM recomputation mid-run — see [Excitation Direction Update](#excitation-direction-update)). Consequences of the fixed one-residue-per-block choice:
-
-- **`-m HEAVY`**: each block contains multiple heavy atoms (backbone + sidechain, protein or nucleic), so it genuinely contributes up to 6 degrees of freedom — the reduced problem has roughly $`6 \times`$ the number of residues degrees of freedom instead of $`3 \times`$ the number of heavy atoms, giving a real speedup for large systems.
-- **`-m CA`, protein residues**: each block is a single Cα atom, which has no meaningful rotation about itself. Therefore, applying RTB on a *purely protein* Cα system present no computational benefit.
-- **`-m CA`, nucleic acid residues**: represented by the three-bead SBP block (P, C1′, C2 — see [Nucleic Acid Support (SBP Model)](#nucleic-acid-support-sbp-model)) rather than a single point, so — like a HEAVY block — it genuinely contributes up to 6 degrees of freedom. A protein–nucleic complex run under `-m CA --rtb` therefore *does* see a real reduction on its nucleic portion, even though its protein portion does not.
-
-**Note:** `--rtb` is not compatible with `-m CHARMM`. It reduces the ENM Hessian, and CHARMM normal modes are precomputed externally and never diagonalized by `pyadmd`.
+The full-Hessian numbering used by `pyadmd run` and `pyadmd enm` is
+unavailable for RTB spectra. These commands reject `--rtb` because the rank of
+a projected eigenpair does not identify a physical eigenpair of the full Hessian.
 
 ## Uniform Normal Modes Combination
 
@@ -416,27 +431,24 @@ With this procedure, the system is kept in a continuous excited state, allowing 
 ## Excitation Direction Update
 Since the excitation vector is obtained from the initial conformation, it is dependent of this configuration. As the system is displaced along this direction and change its conformation, the motion loses its directionality due to mainly anharmonic effects. To prevent the structural distortions produced by the displacement along a vector that is no longer valid, the program update the excitation directions based on the trajectory evolution during the previous excitation steps. This procedure allows the system to adaptively find a relaxed path to follow during the next aMDeNM excitations.
 
-If we consider the $`n^{th}`$ simulation, the next excitation vector, $`\mathbf{Q}_{n+1}`$, is determined based on specific parameter values obtained along the trajectory followed in the $`\mathbf{Q}_n`$ direction. A new excitation vector is defined based on two parameters: the first relates to the effective displacement $`\ell`$ along $`\mathbf{Q}_n`$ during the $`n^{th}`$ excited dynamics by projecting the mass-weighted effective displacement vector $`\mathbf{d}_n = \mathbf{M}^{1/2} ({\langle \mathbf{r} \rangle}_n - \mathbf{r}_n^0)`$ onto the normalized mass-weighted excitation vector $`\mathbf{Q}_n`$, where the $`{\langle \mathbf{r} \rangle}_n`$ is the average position of the structures over the last $`0.2~ps`$ obtained in the $`n^{th}`$ excitation, and $`\mathbf{r}_n^0`$ is the starting position for the following simulation.
+At each adaptive cycle, the current excitation atoms are superposed on the
+displacement reference from the last accepted correction. After rotating the
+active direction into the same frame, the runner measures the absolute
+mass-weighted displacement projected along it, divided by the square root of
+the total selected mass. The projected threshold starts at **0.5 Å**.
 
-The second parameter relates to the relative deviation of the vector $`\mathbf{d}_n`$ with respect to vector $`\mathbf{Q}_n`$, evaluated by the angle $`\alpha_n`$ between them. More precisely, we consider the $`{\cos \alpha}_n`$ obtained by taking the scalar product of these vectors after normalizing $`\mathbf{d}_n`$, as following:
+When that threshold is reached, the runner independently aligns the current and
+previous cycle images to the angular reference before averaging them. It
+expresses the mass-weighted residual of this average in the current MD axes.
+A nonzero residual at an angle of **60° or more** to the active direction
+becomes the new normalized correction direction. The angular reference is
+updated to the aligned average expressed in the current MD frame. Global
+translation and rotation are removed from both displacement tests. A
+collinear or effectively collinear selection, or an indeterminate weighted
+fit, stops adaptive processing before any direction or angular reference is
+replaced. A well-conditioned planar selection can still define a rotation.
 
-$$
-{\cos \alpha}_n = \frac {\mathbf{d}_n \mathbf{Q}_n} {\|\mathbf{d}_n\|}
-$$
-
-A precise rule is followed to decide whether to modify the excitation vector direction after every short simulation run. The excitation vector is changed as soon as $`\ell_n`$, the displacement along $`\mathbf{Q}_n`$, is larger than a threshold value $`\ell_c`$, and when $`\cos {\alpha}`$ is lower than a threshold value $`{\cos \alpha}_c`$. The conditions for choosing the excitation vector between $`\mathbf{d}_n`$ and $`\mathbf{Q}_n`$ for the next simulation are defined by:
-
-$$
-\mathbf{Q}_{n+1} = \begin{cases}
-  \mathbf{Q}_n, & \text{if } \ell \leq \ell_c \\
-  \mathbf{Q}_n, & \text{if } \ell \gt \ell_c \wedge \cos \alpha \ge  {\cos \alpha}_c \\
-  \mathbf{d}_n, & \text{if } \ell \gt \ell_c \wedge \cos \alpha \lt {\cos \alpha}_c
-\end{cases}
-$$
-
-The default value for $`\ell_c`$ is $`0.5 m^{1/2} Å`$ (with $`m`$ being atomic mass unit), and for $`\alpha`$ is $`60°`$.
-
-**Note on `--recalc` and reproducibility:** when `--recalc` is set, reaching this threshold triggers a full ENM recomputation from the current structure (`SimulationRunner._recompute_enm_modes`). With the default `--recalc-method random`, this is followed by a *brand-new random* linear combination of the recomputed modes, rather than the deterministic displacement-based correction above. This random re-combination is independent of the `-seed`/`--seed` flag described in [Uniform Normal Modes Combination](#normal-modes-linear-combination) and is not currently reproducible run-to-run — by design, since its purpose is to re-diversify the excitation direction after the mode subspace itself has changed. With `--recalc-method harmonized`, ENM recomputation is instead performed only after a true angular correction and the corrected direction is transported through the harmonized mode subspace, with no random component (see [ENM Recalculation and Subspace Harmonization](#enm-recalculation-and-subspace-harmonization)). When `--rtb` is also set, the ENM recomputation is performed via the RTB reduction (see [Rotations-Translations of Blocks (RTB)](#rotations-translations-of-blocks-rtb)) rather than direct diagonalization.
+**Note on `--recalc` and reproducibility:** when `--recalc` is set, reaching this threshold triggers a full ENM recomputation from the current structure (`SimulationRunner._recompute_enm_modes`). With the default `--recalc-method random`, this is followed by a *brand-new random* linear combination of the recomputed modes, rather than the deterministic displacement-based correction above. This random re-combination is independent of the `-seed`/`--seed` flag described in [Uniform Normal Modes Combination](#normal-modes-linear-combination) and is not currently reproducible run-to-run — by design, since its purpose is to re-diversify the excitation direction after the mode subspace itself has changed. With `--recalc-method harmonized`, ENM recomputation is instead performed only after a true angular correction and the corrected direction is transported through the harmonized mode subspace, with no random component (see [ENM Recalculation and Subspace Harmonization](#enm-recalculation-and-subspace-harmonization)).
 
 ## ENM Recalculation and Subspace Harmonization
 As the conformation evolves, the ENM modes computed on the initial structure progressively lose their meaning, and individual mode indices computed on a new conformation do not need to correspond to the "same" collective motion: modes may exchange order, change sign, or mix with neighboring modes. The **harmonized** method (`-r`/`--recalc` `--recalc-method harmonized`) addresses this by tracking a *collective subspace* instead of individual mode numbers. It explicitly separates three operations:
@@ -444,6 +456,35 @@ As the conformation evolves, the ENM modes computed on the initial structure pro
 1. the **physical correction** $`\mathbf{Q}_{corr}`$, issued from the observed structural displacement ([Excitation Direction Update](#excitation-direction-update));
 2. the **ENM recalculation**, triggered only when a true angular correction has occurred;
 3. the **harmonization** of the new subspace within a larger search space, followed by the controlled **transport** of $`\mathbf{Q}`$.
+
+### Event-driven orientation tracking of Q
+
+Orientation tracking is enabled by default in adaptive harmonized ENM runs,
+including when alpha and beta are both zero. The provisional default threshold
+is 5° and still requires scientific validation. Use `--q-rotation-threshold DEG`
+to set a different positive threshold below 180°, or `--no-q-rotation-tracking`
+for diagnostics and regression comparisons. At each control cycle, the runner
+fits all heavy atoms of the protein or nucleic acid, excluding solvent, to a
+fixed geometry using Kabsch, with coordinates
+already available on the CPU. It uses uniform fit weights and reports the
+post-fit RMSD in Å.
+
+When the angle relative to the last applied orientation exceeds the
+threshold, the runner rotates the fixed reference direction into the
+current MD axes and recomputes the target velocity at the same excitation
+energy. The energy controller still determines whether to reinject
+velocities. A new direction after an angular correction or ENM transport
+starts a new tracking reference. The angular-correction and ENM references
+remain independent.
+
+Each cycle logs its angle, RMSD and decision in `q_rotation.csv`. Internal
+deformations can produce an apparent rotation. The RMSD is diagnostic and
+does not veto an event. An indeterminate fit stops the run with a diagnostic.
+The tracking state is saved with each adaptive checkpoint and at the end of a run. Restart and append require the matching tracker state,
+atom indices, settings and checkpoint. A legacy checkpoint without tracking
+state cannot be resumed with tracking enabled. The runner reports this explicitly
+and requires a fresh run. The active threshold and tracking setting are recorded
+in `pyAdMD_params.json`. Non-harmonized ENM runs retain their existing behavior.
 
 ### Active Subspace and Search Space
 Let $`\mathbf{U}_m`$ be the previous active subspace of dimension $`m`$ (the modes given by `-nm`) and $`\mathbf{V}_M`$ the new search subspace of dimension $`M \geq m`$ (the modes given by `--subspace-search-modes`; $`M = m`$ when omitted):
@@ -493,25 +534,24 @@ $$
 
 Thus $`\alpha = 0`$ keeps $`\mathbf{Q}_{corr}`$, $`\alpha = 1`$ uses entirely the transported direction (discarding the component of $`\mathbf{Q}_{corr}`$ outside the harmonized subspace), and intermediate values perform a normalized interpolation. $`\alpha`$ is **not** a fraction of energy distributed among the search modes: the excitation energy is always set by `-ek` along $`\mathbf{Q}_{final}`$.
 
-With beta disabled, each harmonization appends one row to `subspace_overlap.csv` (replica, cycle, correction index, $`m`$, $`M`$, active and search modes, $`\Omega`$, singular values, principal angles, $`\alpha`$) and the matching coefficients to `subspace_matching_coefficients.csv`. The successive archived vectors (`cntrl_vector.vec.N`) are the $`N`$-th $`\mathbf{Q}_{final}`$, with vector 1 being the initial $`\mathbf{Q}`$; the angle between successive archived vectors combines the physical correction and the transport and must not be interpreted as the isolated effect of the harmonization.
+Each harmonization appends one row to `subspace_overlap.csv` (replica, cycle, correction index, $`m`$, $`M`$, active and search modes, $`\Omega`$, singular values, principal angles, $`\alpha`$) and the matching coefficients to `subspace_matching_coefficients.csv`. The successive archived vectors (`cntrl_vector.vec.N`) are the $`N`$-th $`\mathbf{Q}_{final}`$, with vector 1 being the initial $`\mathbf{Q}`$; the angle between successive archived vectors combines the physical correction and the transport and must not be interpreted as the isolated effect of the harmonization.
 
 If the ENM recalculation fails, the physical correction $`\mathbf{Q}_{corr}`$ is kept (no second correction is applied) and archived.
 
 [Back to top ↩](#)
 * ****
 
-
 ## Optional Transverse Diversification with Beta
 
 ### Purpose and relationship to alpha
 
-The active subspace contains a small number of collective directions, whereas the larger search reservoir allows those directions to be tracked when newly computed modes change order, sign, or composition. Alpha controls transport toward the tracked active subspace. Beta optionally adds a configurable number of directions selected from a separately harmonized full reservoir. These directions favor motion transverse to the alpha-corrected excitation while penalizing high stiffness. This can alter the path explored; it does not guarantee either wider sampling or smaller excursions.
+The active subspace contains a small number of collective directions, whereas the larger search reservoir allows those directions to be tracked when newly computed modes change order, sign, or composition. Alpha controls transport toward the tracked active subspace. Beta optionally adds a configurable number of directions selected from a separately harmonized full reservoir. These directions favor motion transverse to the alpha-corrected excitation while penalizing high stiffness. This can alter the explored path; it does not by itself guarantee wider sampling or smaller excursions.
 
-Let $m$ be the number of distinct active modes given to `-nm`, $B$ the positive integer given to `--subspace-beta-count` (default 3), and $M$ the number of distinct search modes. Positive beta requires $M\ge m+B$, with every active mode in the reservoir. The reservoir is limited by the available ENM spectrum. All contributions form **one normalized excitation direction**. A harmonized reservoir direction is generally a combination of several instantaneous ENM eigenvectors, and its persistent label is not necessarily the same physical motion as the instantaneous eigenmode with that number.
+Let $m$ be the number of distinct active modes given to `-nm`, $B$ the positive integer given to `--subspace-beta-count` (default 3), and $M$ the number of distinct search modes. Positive beta requires $M\ge m+B$, with every active mode in the reservoir. The reservoir is limited by the available ENM spectrum. All contributions form **one normalized excitation direction**. A harmonized reservoir direction is generally a combination of several instantaneous ENM eigenvectors, so its persistent label need not correspond to the instantaneous eigenmode with the same number.
 
 ### Coordinates and alpha-corrected direction
 
-All vectors below are columns in the same mass-weighted coordinate system and rigid-body frame. Let $N$ be the number of excitation atoms and $M$ the number of search modes. Unit vectors have Euclidean norm one in this mass-weighted space. The new coordinates and vectors are first rotated into the old reference frame using mass-weighted Kabsch alignment. In the positive-beta path, the resulting direction and both stored bases are rotated back into the current MD frame after the calculation.
+All vectors below are columns in the same mass-weighted coordinate system and rigid-body frame. Let $N$ be the number of excitation atoms and $M$ the number of search modes. Unit vectors have Euclidean norm one in this mass-weighted space. The new coordinates and vectors are first rotated into the old reference frame using mass-weighted Kabsch alignment. The resulting direction and both stored bases are then rotated back into the current MD frame, so the stored basis and its reference positions share one frame.
 
 Let $H\in\mathbb{R}^{3N\times m}$ be the orthonormal harmonized active basis obtained by the rectangular Procrustes procedure described above, and let $q$ be the normalized direction after the displacement-based correction. Define
 
@@ -524,14 +564,16 @@ Here $HH^\top$ is the orthogonal projector onto the active subspace, $q_h$ is th
 
 ### Harmonizing the full reservoir
 
-Let $E\in\mathbb{R}^{3N\times M}$ contain the newly calculated search vectors after alignment. Write its reduced QR factorization as $E=VT$, where $V^\top V=I_M$ and $T$ is triangular. Let $A$ be an orthonormal basis of the previously stored full reservoir in the same frame. A separate, square Procrustes calculation gives
+Let $E\in\mathbb{R}^{3N\times M}$ contain the newly calculated search vectors after alignment. Write its reduced QR factorization as $E=VT$, where $V^\top V=I_M$ and $T$ is triangular. Let $A$ be the QR basis of the previously stored full reservoir in the same frame. Its triangular factor has a positive diagonal so that a stored orthonormal basis retains its column orientations. A separate, square Procrustes calculation gives
 
 $$
 A^\top V=L_R\Sigma_R R_R^\top,\qquad
 O=R_RL_R^\top,\qquad W=VO.
 $$
 
-The columns $w_j$ of $W$ form the current orthonormal, continuously oriented reservoir. This full-reservoir alignment is distinct from the rectangular calculation that produces the active basis with $m$ columns $H$. Both bases are stored for the next update. The singular values in $\Sigma_R$ measure reservoir continuity.
+The columns $w_j$ of $W$ form the current orthonormal, continuously oriented reservoir. This full-reservoir alignment is distinct from the rectangular calculation that produces the active basis with $m$ columns $H$. Both bases are stored for the next update. The singular values in $\Sigma_R$ measure reservoir continuity. A recalculation
+with a numerically deficient reservoir overlap stops with a rank diagnostic
+and retains the previous adaptive state.
 
 To express these transported directions in the original new-mode coordinates, define
 
@@ -560,7 +602,7 @@ d_j=\sqrt{\max(0,1-p_j^2)},\qquad
 s_j=d_j\sqrt{\frac{\lambda_{ref}}{\kappa_j}}.
 $$
 
-Because $w_j$ and $q_c$ are normalized, $p_j$ is their cosine, and $d_j$ measures their transverse separation. Numerically, the cosine is clipped to $[-1,1]$. The factor involving stiffness favors softer directions. A direction can therefore receive a high score through both transverse orientation and low stiffness. Transversality is used for **selection**; the implementation does not replace $w_j$ with a normalized orthogonal residual.
+Because $w_j$ and $q_c$ are normalized, $p_j$ is their cosine, and $d_j$ measures their transverse separation. Numerically, the cosine is clipped to $[-1,1]$. The stiffness factor favors softer directions, so a direction can score highly through both transverse orientation and low stiffness. Transversality is used for **selection**; the implementation does not replace $w_j$ with a normalized orthogonal residual.
 
 ### Exclusion, selection, and sign continuity
 
@@ -570,7 +612,7 @@ $$
 a_j=\|H^\top w_j\|^2=\sum_{i=1}^{m}(h_i^\top w_j)^2.
 $$
 
-Exclude the $m$ reservoir directions with largest $a_j$. Among the remaining directions, select the $B$ largest scores $s_j$; denote their indices by $J$. Exclusion limits duplication of the active space but does not impose exact orthogonality. Relative score ties rounded at $10^{-12}$ retain the persistent reservoir ordering. $B$ meaningful candidates with scores above $10^{-12}$ are required. With exactly $M=m+B$ search modes, every remaining candidate must qualify; a larger reservoir lets the score choose among alternatives.
+Exclude the $m$ reservoir directions with largest $a_j$. Among the remaining directions, select the $B$ largest scores $s_j$; denote their indices by $J$. Exclusion limits duplication of the active space but does not impose exact orthogonality. Scores that agree to $10^{-12}$ relative precision keep the persistent reservoir ordering. $B$ candidates with scores above $10^{-12}$ are required. With exactly $M=m+B$ search modes, every remaining candidate must qualify; a larger reservoir lets the score choose among alternatives.
 
 For the selected directions, define equal-magnitude coefficients
 
@@ -591,9 +633,9 @@ q_{new}=\frac{q_c+\beta S}{\|q_c+\beta S\|}
 =\frac{q_c+\beta S}{\sqrt{1+\beta^2+2\beta q_c^\top S}}.
 $$
 
-Beta sets the relative amplitude of the supplementary combination before normalization. It is neither an energy fraction nor a direct count-based division of the excitation energy. The code verifies $q_{new}^\top q_c>0$; this local continuity condition does not prevent a later trajectory from returning toward its starting conformation.
+Beta sets the relative amplitude of the supplementary combination before normalization. It is neither an energy fraction nor a count-based division of the excitation energy. The code verifies $q_{new}^\top q_c>0$; this local continuity condition does not prevent a later trajectory from returning toward its starting conformation.
 
-For a unit mass-weighted direction, the positive-beta velocity conversion has the form
+For a unit mass-weighted direction, the harmonized velocity conversion has the form
 
 $$
 v_{exc,i}=\sqrt{2E_{target}}\,\frac{q_{new,i}}{\sqrt{m_i}},\qquad
@@ -613,29 +655,34 @@ The off-diagonal term is retained and reported. Harmonized directions are not ge
 
 ### Activation, constraints, and diagnostics
 
-Append these options to a complete `run` command with the appropriate molecular inputs:
+Beta is enabled by adding the following options to a `run` command (see [Using alpha harmonization with beta diversification](#using-alpha-harmonization-with-beta-diversification)):
 
 ```text
--m CA -nm 7,8,9 -r --recalc-method harmonized
---subspace-search-modes 7,8,9,10,11,12,13,14,15,16
---subspace-alpha 0.5 --subspace-beta 0.2
+-r --recalc-method harmonized
+--subspace-search-modes <M labels, including all -nm modes>
+--subspace-alpha <alpha> --subspace-beta <beta> [--subspace-beta-count <B>]
 ```
 
-These are command options, not a standalone shell command. `HEAVY` is also supported. Positive beta requires $0<\beta<\infty$ and $0\leq\alpha\leq1$, at least one active mode, and at least $m+B$ distinct search modes containing all active modes and excluding labels 1–6. The excitation selection must include the entire ENM representative-atom selection. The example mode range and parameters are illustrative, not universal optimal settings.
+Positive beta requires $0<\beta<\infty$ and $0\leq\alpha\leq1$, at least one active mode, and at least $m+B$ distinct search modes containing all active modes and excluding labels 1–6. The excitation selection must include the entire ENM representative-atom selection. `HEAVY` is also supported. The mode ranges and parameter values in the examples illustrate the syntax; they are not general recommendations.
 
-`--subspace-beta 0` is the default and retains the historical alpha transport and velocity-conversion path. Positive beta additionally uses consistent current-frame transport and mass-weighted-to-physical velocity conversion. Therefore a beta-zero versus positive-beta comparison includes these implementation differences as well as the supplementary mixture. The release does not claim bitwise identical complete MD trajectories to 3.5.0.
+`--subspace-beta 0` is the default. Both harmonized paths use the same frame convention and convert the unit mass-weighted direction to physical excitation velocities using the inverse square root of each atomic mass. Positive beta adds the supplementary mixture.
 
-Beta updates write `subspace_candidates.csv` (all candidate scores, overlaps, selections, and coefficients), `subspace_diversity.csv` (selection, continuity, stiffness, participation, and collectivity summaries), and `subspace_diversity_N.npz` (full matrices and coefficients). The selected labels refer to tracked reservoir directions. `subspace_overlap.csv` remains available; for positive beta the active matching information is stored in the NPZ diagnostics rather than the legacy matching-coefficients CSV.
+Beta updates write `subspace_candidates.csv` (candidate scores, overlaps, selections and coefficients), `subspace_diversity.csv` (selection, continuity, stiffness, participation and collectivity summaries) and `subspace_diversity_N.npz` (full matrices and coefficients). The selected labels refer to tracked reservoir directions. `subspace_overlap.csv` is written in both modes.
 
-### Replica initialization, trajectory output, and restart
+### Restart and state
 
-Every fresh replica resets the adaptive displacement threshold to 0.5 Å, clears accumulated averages and ENM bases, and reconstructs its own initial state. A restart restores the saved adaptive state instead. Beta restart state includes the active basis, full reservoir, reference coordinates, and configuration checks; retain all associated files and use the native `restart` or `append` commands. Do not change alpha, beta, the β count, mode selections, or model in a saved state to convert an existing simulation.
+Every fresh replica resets the adaptive displacement threshold to 0.5 Å and clears accumulated averages and ENM bases. A restart restores the saved adaptive state instead. The beta restart state includes the active basis, the full reservoir, the reference coordinates and the configuration; the restart verifies these against the saved checksums and checkpoint. Do not change alpha, beta, the beta count, the mode selections or the model of a saved run; start a new run to use different settings.
 
-As in 3.6.0, the main DCD records **one frame every five excitation cycles**, for both alpha-only and beta runs. The dynamics, kinetic-energy checks, and per-cycle logging retain their cycle cadence. With 50 steps per cycle and a 2 fs timestep, frames are separated by 0.5 ps and a fresh 500 ps run yields 1,000 frames. The frame count is the integer part of completed cycles divided by five. Checkpoint step counts and adaptive state remain authoritative. Start new runs when moving from the original 3.5.0 output cadence; direct migration of old restart directories is not supported.
+### Invalid mode-count configurations
 
-### Release validation and scope
+For positive beta, the reservoir must contain at least $m+B$ distinct modes, including every active mode and excluding rigid-body modes 1–6. Invalid configurations stop with an error before the simulation starts, and counts are never silently reduced. For example, four active modes with four beta directions require at least eight reservoir modes; seven produces an error stating the required and supplied counts.
 
-The 3.7.0 release was checked with CPU numerical and runner-method regressions, including legacy 3+3, variable counts, and restart metadata. These checks use test doubles for the simulation engine; they do not establish GPU trajectory or restart equivalence. Scientific outcomes from PMI are system-specific and do not establish a universally preferable alpha, beta, or energy setting.
+During adaptive recomputation, the software also checks that enough meaningful transverse candidates remain. If not, it stops and reports the available and requested counts. A larger reservoir or fewer beta directions should be tested in a fresh run.
+
+Beta may equal or exceed alpha, including values above 1. Alpha remains an interpolation coefficient between 0 and 1. Beta is a relative amplitude, not a percentage or an energy fraction. For example, `--subspace-alpha 0.3 --subspace-beta 0.7` is valid, and no condition $\alpha+\beta\leq1$ is imposed. For $\beta>1$, the equivalent mixture $q_c/\beta+S$ is normalized, which avoids overflow.
+
+[Back to top ↩](#)
+* ****
 
 # pyAdMD Applications
 The Adaptive MDeNM method takes self-computed Cα or heavy atoms ENM modes or CHARMM-computed normal modes as collective variables to improve Molecular Dynamics sampling.
@@ -669,7 +716,7 @@ Alternatively, one can recompute ENM modes instead of change the excitation vect
 The program do a linear combination of the supplied normal modes to compute the excitation direction. This imply that the more modes are provided, the more replicas will be necessary to cover the hyperspace described by these modes.
 
 ## Atom selection
-Create an atom selection to apply the energy injection using *[MDAnalysis selection language](https://userguide.mdanalysis.org/1.1.1/selections.html)*. Must be written between quotes. This same selection (`-sel`/`--selection` at `run` time) is later reused by `pyadmd analyze` as the default scope for most structural metrics — see [Analysis Selection Scope](#analysis-selection-scope).
+Create an atom selection to apply the energy injection using *[MDAnalysis selection language](https://userguide.mdanalysis.org/1.1.1/selections.html)*. Must be written between quotes. This same selection (`-sel`/`--selection` at `run` time) is later reused by `pyadmd analyze` as the default scope for most structural metrics.
 
 The excitation, the direction correction and the ENM-recalculation subspace operate on the ENM representative atoms **within** this selection: for `-m CA`, the Cα atoms of protein residues and the P, C1′ and C2 beads of nucleic acid residues; for `-m HEAVY`, all non-hydrogen atoms. With `--recalc`, every excitation atom must be protein or nucleic acid.
 
@@ -680,6 +727,7 @@ The excitation, the direction correction and the ENM-recalculation subspace oper
 - **`-src`/`--source`**: Input engine type, **`NAMD`** (binary `.coor`/`.vel`/`.xsc`) or **`OPENMM`** (XML restart `.rst`) (**required**)
 
 - **`-m`/`--model`**: Normal modes model type, **`CA`** ENM, **`HEAVY`** Atoms ENM or **`CHARMM`** (**required**. Default: **`CA`**)
+- **`-c`/`--cutoff`**: ENM interaction cutoff in Å for the initial calculation and all recalculations. Defaults to **15** for CA and **12** for HEAVY.
 
 - **`-nm`/`--modes`**: Normal modes to excite (**optional**. Default: **`7,8,9`**)
 
@@ -687,7 +735,7 @@ The excitation, the direction correction and the ENM-recalculation subspace oper
 
 - **`-t`/`--time`**: Simulation time (**optional**. Default: **`250`** ps)
 
-- **`-sel`/`--selection`**: Atom selection to apply the energy injection (**optional**. Default: **`"protein"`**). Also becomes the default scope for most `pyadmd analyze` structural metrics — see [Analysis Selection Scope](#analysis-selection-scope).
+- **`-sel`/`--selection`**: Atom selection to apply the energy injection (**optional**. Default: **`"protein"`**). Also becomes the default scope for most `pyadmd analyze` structural metrics.
 
 - **`-rep`/`--replicas`**: Number of replicas to run (**optional**. Default: **`10`**)
 
@@ -703,9 +751,9 @@ The excitation, the direction correction and the ENM-recalculation subspace oper
 
 - **`--subspace-alpha`**: Mixing factor $`\alpha \in [0, 1]`$ between the physical correction $`\mathbf{Q}_{corr}`$ and the transported direction $`\mathbf{Q}_{harm}`$ for `--recalc-method harmonized` (**optional**. Default: **`1.0`**).
 
-- **`--subspace-beta`**: Optional transverse diversification amplitude (default **0**). Positive values require `finite beta > 0 and 0 <= alpha <= 1`. See [beta equations and constraints](#optional-transverse-diversification-with-beta).
+- **`--subspace-beta`**: Amplitude of the optional transverse diversification (**optional**. Default: **`0`**, disabled). Positive values require `-r --recalc-method harmonized`, an ENM model (`CA` or `HEAVY`), and a search space that satisfies the count rule in [Activation, constraints, and diagnostics](#activation-constraints-and-diagnostics).
 
-- **`--subspace-beta-count`**: Number of supplementary directions (positive integer; default **3**). When β is positive, the search reservoir must contain at least the active count plus this count. It has no effect if β is zero.
+- **`--subspace-beta-count`**: Number of supplementary transverse directions $`B`$ (positive integer; **optional**. Default: **`3`**). It has no effect when `--subspace-beta` is `0`.
 
 ### Files
 `pyadmd run` automatically creates the `inputs/` directory in the current
@@ -727,6 +775,14 @@ below into it.
 **OpenMM input files** (**required when `-src OPENMM`**):
 - **`-rst`/`--rstfile`**: OpenMM XML restart file (`.rst`), written via `XmlSerializer.serialize(state)` from a state built with `getPositions=True, getVelocities=True`
 
+### Initial combinations and replica selection
+
+`run --replicas N` and `run --num-combinations N` name the total size of the initial ensemble (default 10 for a new series). With neither option, a saved manifest supplies the count. If both are supplied, their values must agree. `--run-replicas all` is the default. To generate 24 directions and run only the saved direction 13, use `--num-combinations 24 --run-replicas 13`. A selection such as `--run-replicas 1 5-7 12 15` uses the original ensemble numbering.
+
+Before starting dynamics, pyADMD publishes the complete ensemble in `rep-struct-list`. The manifest records the ordered vectors, the generator's back-projected coefficients, the reference coordinates, the atom mapping, masses, inputs and SHA-256 checksums. Subsequent `run` invocations verify the recorded files and start only absent replicas. Use `restart` for interruptions and `append` to extend the time. For an older directory, `--validate-combinations` inspects the existing files read-only and checks each available replica's archived initial vector. The report distinguishes vectors matching an archived copy from vectors with only current integrity checks.
+
+The alanine CUDA launcher accepts the same options with an ensemble default of 24 and replica selection default of `all`. Pass `--run-replicas 13` explicitly for the former single-replica protocol. Its `--resume --time N` uses a total target time of N ps for selected existing checkpoints.
+
 ### Feature Flags
 - **`-n`/`--no-correc`**: Disable excitation vector direction correction and compute standard MDeNM
 
@@ -736,7 +792,6 @@ below into it.
 
 - **`--full-ener`**: Write per-term energy decomposition (BOND, ANGLE, DIHED, IMPRP, CMAP, UBREY, NBFIX, NONBONDED, etc.) to `rep{N}_ener_decomp.log` every cycle
 
-- **`--rtb`**: Use RTB (Rotations-Translations of Blocks) reduction for ENM diagonalization instead of direct full-Hessian diagonalization — see [Rotations-Translations of Blocks (RTB)](#rotations-translations-of-blocks-rtb). Blocks are fixed at one residue each. Only valid with `-m CA` or `-m HEAVY` (not `CHARMM`). Also applies to any `--recalc` ENM recomputation mid-run, with either `--recalc-method`.
 
 ### Run Output Files
 Besides the trajectory, logs and projection files described in [Analysis](#analysis-1), each replica folder may contain the excitation-vector archives and ENM-recalculation diagnostics below.
@@ -746,7 +801,9 @@ Besides the trajectory, logs and projection files described in [Analysis](#analy
 - **`step_{cycle}.pdb`** and **`step_{cycle}_enm/`** (`--recalc`): structure at which each ENM recalculation was performed and its ENM output (mode vectors and trajectories).
 - **`recalc_factors_{N}.csv`** (`--recalc-method random`, inside `step_{cycle}_enm/`): random combination factors of the $`N`$-th recombination.
 - **`subspace_overlap.csv`** (`harmonized`): one row per harmonization — replica, cycle, correction index, $`m`$, $`M`$, active and search modes, $`\Omega`$, singular values $`\sigma_i`$, principal angles (degrees), $`\alpha`$.
-- **`subspace_matching_coefficients.csv`** (`harmonized`): coefficients of each of the $`M`$ search modes in each of the $`m`$ matched directions (entries of $`\mathbf{R}_m`$).
+- **`subspace_matching_coefficients.csv`** (`harmonized`, alpha path): coefficients of each raw search mode in each matched direction.
+- **`subspace_candidates.csv`**, **`subspace_diversity.csv`**, **`subspace_diversity_N.npz`** (`--subspace-beta` > 0): per-candidate scores and selections, per-update diversity summaries, and the full arrays of the N-th beta update (see [Optional Transverse Diversification with Beta](#optional-transverse-diversification-with-beta)).
+- **`_state_*.npy`**, **`correction_state.json`**, **`_state_enm_diversity.json`** (beta): the adaptive state required for `restart` and `append`. Do not delete them while a run is unfinished.
 
 ## Append
 ### Parameters
@@ -765,7 +822,7 @@ All parameters are optional; the `fel` subcommand reads its input trajectories a
 - **`-s`/`--sel`**: MDAnalysis selection string used for GROMOS RMSD clustering (**optional**. Default: **`"protein and name CA"`**)
 - **`--max-centroids`**: Maximum number of centroids submitted to MD. When the cluster count exceeds this value, exactly this many centroids are selected by greedy farthest-point (MaxMin) sampling to maximize conformational diversity (**optional**. Default: **`50`**)
 
-**Note:** `-s`/`--sel` and `-T`/`--temp` must stay the same across repeated `fel` calls on the same simulation — see [Extending a Previous Free Energy Calculation](#extending-a-previous-free-energy-calculation). This `-s`/`--sel` selection is independent of `run`'s `-sel`/`--selection`: it controls GROMOS clustering only, while `run`'s selection controls both energy injection and (by default) the scope of most `pyadmd analyze` metrics — see [Analysis Selection Scope](#analysis-selection-scope).
+**Note:** `-s`/`--sel` and `-T`/`--temp` must stay the same across repeated `fel` calls on the same simulation — see [Extending a Previous Free Energy Calculation](#extending-a-previous-free-energy-calculation). This `-s`/`--sel` selection is independent of `run`'s `-sel`/`--selection`: it controls GROMOS clustering only, while `run`'s selection controls both energy injection and (by default) the scope of most `pyadmd analyze` metrics.
 
 ## Analysis
 ### Parameters
@@ -800,13 +857,12 @@ Each analysis step can be independently disabled. When skipped, that metric will
 
 - **`-c`/`--cutoff`**: Interaction cutoff distance, in Å (**optional**. Default: **`15.0`** for CA, **`12.0`** for HEAVY).
 
-- **`-k`/`--spring-constant`**: ENM harmonic spring constant, in kcal/mol/Å² (**optional**. Default: **`1.0`**).
+- **`-k`/`--spring-constant`**: ENM harmonic spring constant, in kJ/mol/nm² (**optional**. Default: **`1.0`**).
 
 - **`--max-modes`**: Number of non-rigid-body vibrational modes to compute (**optional**. Default: **`50`**).
 
-- **`--output-modes`**: Number of modes (file-labeled 1 through N, where label 1 is the first non-rigid mode) to write vectors/trajectories for (**optional**. Default: **`10`**).
+- **`--output-modes`**: Number of admissible internal modes to export under their physical labels (**optional**. Default: **`10`**).
 
-- **`--rtb`**: Use RTB reduction for diagonalization instead of direct full-Hessian diagonalization (**optional**. Default: disabled).
 
 ### Skip Flags
 Collectivity, contributions, RMSF, DCCM, and mode vector/trajectory writing can each be independently disabled:
@@ -829,8 +885,10 @@ Collectivity, contributions, RMSF, DCCM, and mode vector/trajectory writing can 
 ```
 enm_output/
 ├── {base_name}_{model}_structure.pdb      # reduced‑resolution structure (Cα or heavy atoms)
-├── {base_name}_{model}_frequencies.npy    # vibrational frequencies (filtered, non‑rigid modes)
-├── {base_name}_{model}_modes.npy          # eigenvector matrix (filtered, non‑rigid modes)
+├── {base_name}_{model}_frequencies.npy    # frequencies in physical spectral order
+├── {base_name}_{model}_modes.npy          # eigenvectors in physical spectral order
+├── {base_name}_{model}_eigenvalues.npy    # signed eigenvalues in the same order
+├── {base_name}_{model}_mode_numbering.txt # physical numbering convention
 ├── collectivity.csv                       # per‑mode collectivity (κ) and frequency (cm⁻¹) (omitted with --no-collectivity)
 ├── mode_contributions.png                 # per‑mode and cumulative variance contributions (omitted with --no-contributions)
 ├── rmsf_plot.png                          # NMA‑predicted residue RMSF (harmonic approximation) (omitted with --no-rmsf)
@@ -991,7 +1049,7 @@ The analysis module reads simulation parameters from the `pyAdMD_params.json` fi
 
 - Number of replicas
 - Total simulation time
-- Atom selection criteria (used to scope RMSD/RoG/SASA/hydrophobic-exposure/DSSP — see [Analysis Selection Scope](#analysis-selection-scope))
+- Atom selection criteria (used to scope RMSD/RoG/SASA/hydrophobic-exposure/DSSP
 - Input file paths
 
 When `-src fel` is used, the shared production time axis (applied uniformly across all centroids) is instead read from `fel/run_metadata.json`'s `production_ps` value; `pyAdMD_params.json` is still used to locate the shared PSF topology file and the analysis selection.
@@ -1066,7 +1124,7 @@ Furthermore, some basic analyses are written inside each replica folder at the e
 * ****
 
 # Usage Examples
-Example files are available at the **[tutorial](tutorial)** folder (human calmodulin). We encourage users to test the multiple usages of **pyAdMD** using these files to get familiar with the method.
+Example files are available at the **[tutorial](tutorial)** folder (human calmodulin). We encourage users to test the multiple usages of **pyAdMD** using these files to get familiar with the method. Replace the `tutorial/` paths below with your own OpenMM- or NAMD-compatible inputs.
 
 ## Using OpenMM inputs and heavy atoms NMs
 ```
@@ -1121,9 +1179,7 @@ pyadmd run -src OPENMM \
 ```
 ## Using alpha harmonization with beta diversification
 
-This example uses three active modes (7–9), a ten-mode search reservoir
-(7–16), alpha = 0.5, beta = 0.2, and an excitation energy of 1.2 kcal/mol
-for 24 combinations, each simulated for 500 ps:
+Three active modes (7–9), a ten-mode search reservoir (7–16), alpha = 0.5, beta = 0.2, and 1.2 kcal/mol excitation energy over 500 ps:
 
 ```bash
 pyadmd run -src OPENMM \
@@ -1144,17 +1200,7 @@ pyadmd run -src OPENMM \
            --subspace-beta 0.2
 ```
 
-Run from a new simulation directory and replace the illustrative `tutorial/`
-paths with your actual OpenMM-compatible inputs. The tutorial files are not
-included in this archive. Supply `-str /path/to/system.str` if required by your
-input setup. The excitation selection must include all ENM representative atoms.
-These parameters illustrate the syntax and are not universally optimal settings.
-
-For four active modes and three supplementary directions, change `-nm 7,8,9` to `-nm 7,8,9,10` and keep the default count. For four plus four, also add `--subspace-beta-count 4`. The ten-mode reservoir above works for either count, provided the ENM has all the requested internal modes and enough eligible directions. To run the
-corresponding alpha-only calculation, use a separate directory and change
-`--subspace-beta 0.2` to `--subspace-beta 0`. Beta changes the combined direction;
-`-ek` independently sets its excitation-energy target. See
-[the beta equations and implementation details](#optional-transverse-diversification-with-beta).
+Run from a new simulation directory. The excitation selection must include all ENM representative atoms. For four active modes with the default three supplementary directions, use `-nm 7,8,9,10` with the same reservoir; for four plus four, also add `--subspace-beta-count 4` and provide at least eight reservoir modes. To run the alpha-only counterpart in a separate directory, set `--subspace-beta 0`. Beta changes the geometry of the combined direction; `-ek` independently sets its energy target. See [Optional Transverse Diversification with Beta](#optional-transverse-diversification-with-beta).
 
 ## Restart unfinished pyAdMD simulations
 ```
@@ -1198,22 +1244,39 @@ pyadmd clean
 
 # Installation
 
-This archive is the self-contained **3.7.0** source distribution. Extract it into a new directory (the ZIP has the same flat layout as 3.5.0):
+`pyadmd` is published on [PyPI](https://pypi.org/project/pyadmd/) and it can be installed by:
 
-```bash
-mkdir -p pyAdMD-3.7.0
-unzip pyAdMD-3.7.0.zip -d pyAdMD-3.7.0
-cd pyAdMD-3.7.0
-python -m pip install .
-python -c "import pyadmd; print(pyadmd.__version__, pyadmd.__file__)"
-python -m pyadmd run --help
+```
+pip install pyadmd
 ```
 
-Use Python 3.12 or later in an isolated environment. In an existing, fully configured pyAdMD/OpenMM/CuPy environment, `python -m pip install --no-deps .` installs this source without changing dependencies. It does not check that the required dependencies are installed. Run outside other pyAdMD source trees and check the printed version and path. No patch application is needed. The beta routines are integrated in `src/pyadmd/modes/subspace.py`.
 
-The dependency declarations retain the CUDA 12-oriented configuration of the supplied distribution, including `openmm[cuda12]>=8.3.1` and `cupy-cuda12x>=13.6`. CuPy is imported directly by the ENM and free-energy modules; this is not a CPU-only runtime distribution. Match the installed GPU libraries to the actual driver/runtime environment rather than assuming that a CUDA version displayed by the driver specifies the installed Python packages. Compatibility of alternative CUDA dependency combinations has not been verified here. The build backend requires setuptools 77 or later for the declared SPDX license metadata.
+Alternatively, install from source (`pyproject.toml`, `src/` layout). From the
+repository root:
 
-This archive does not imply publication of version 3.7.0 on PyPI or the upstream repository. Installing an unversioned package from PyPI may install a different release. Authors, license, upstream links, and the original functionality documentation are retained.
+```
+pip install .
+```
+
+`pyadmd` requires a CUDA-enabled GPU. Two dependencies need to be told about
+your CUDA toolkit version — both default to CUDA 12.x here:
+
+- `openmm[cuda12]`: the base `openmm` PyPI package only ships the CPU/OpenCL/Reference
+  platforms; the `[cuda12]` extra additionally installs the CUDA-compiled
+  platform (pip-native — no separate conda install or source build needed).
+- `cupy-cuda12x`: imported unconditionally at module load time (`enm/calculator.py`),
+  so it's a required dependency, not optional.
+
+If your CUDA toolkit is 12.x but a different minor/major release, or CUDA
+13.x, adjust the `openmm[cuda12]` extra to `openmm[cuda13]` accordingly.
+
+**Note:** OpenMM's pip wheels only build CUDA platforms for CUDA 12 and
+above — if your CUDA toolkit is 11.x, the `[cuda12]`/`[cuda13]` pip extras
+won't work; drop the extra (falling back to the OpenCL platform) or install
+via conda instead (`conda install -c conda-forge openmm`, which supports
+older CUDA versions), then `pip install` the rest of `pyadmd`'s dependencies
+into that environment. Either way, also swap `cupy-cuda12x>=13.6` for
+`cupy-cuda11x>=13.6` in `pyproject.toml`.
 
 # Dependencies
 Python dependencies are declared in `pyproject.toml` and installed automatically
@@ -1231,9 +1294,7 @@ by `pip install`. Requires Python ≥ 3.12. Core dependencies:
   - `numba>=0.61.2`
   - `biopython`
   - `cupy-cuda12x>=13.6` (GPU-accelerated ENM diagonalization)
-
-External system dependency (must be installed separately):
-  - `dssp` (>=4.2.2), required for secondary structure analysis. Refer to the *[DSSP official GitHub repository](https://github.com/PDB-REDO/dssp?tab=readme-ov-file#building)* for building details.
+  - `rs-dssp>=0.2.1`
 
 [Back to top ↩](#)
 * ****
@@ -1260,19 +1321,67 @@ If you experience a bug or have a suggestion, please contact:
 *[laraptr [at] unicamp.br](mailto:laraptr@unicamp.br)*
 
 [Back to top ↩](#)
-### Invalid mode-count configurations
 
-For positive beta, the reservoir must contain at least m + B distinct modes,
-where m is the number of active modes and B is --subspace-beta-count.
-It must include every active mode and exclude rigid-body modes 1–6.
-Invalid configurations stop with an error before simulation; counts are never
-silently reduced. For example, four active modes and four beta directions
-require at least eight reservoir modes. Seven produces an error reporting the
-required and supplied counts and suggesting which options to change.
+### Replica trajectories and checkpoints
 
-During adaptive recomputation, the software also checks that enough meaningful
-transverse candidates remain. If this fails, it stops with the available and
-requested counts. A larger reservoir or fewer beta directions should be tested
-in a fresh run; do not change the parameters of an existing restart.
+A normal `run` writes the full system (including solvent and ions) to
+`repN/repN.dcd`, with one frame per control cycle. Changing `--cycle-steps`
+still changes the duration of a control cycle. The following options apply
+to replica simulations:
 
-Beta may equal or exceed alpha, including values above 1. Alpha remains an interpolation coefficient between 0 and 1. Beta is a relative amplitude, not a percentage or energy fraction. For example, --subspace-alpha 0.3 --subspace-beta 0.7 is valid. No condition alpha + beta <= 1 is imposed. For beta > 1, the equivalent mixture q_c / beta + S is normalized to avoid overflow.
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--no-full-dcd` | Off | Suppress the full-system DCD. |
+| `--full-dcd-interval-cycles N` | 1 | Write a full-system frame every N control cycles. |
+| `--molecular-dcd` | Off | Write `repN_molecule.dcd` and `biomolecule_initial.pdb` for each replica. |
+| `--molecular-dcd-interval-cycles N` | 1 | Write an enabled molecular trajectory every N cycles, independently of the full DCD. |
+| `--checkpoint-interval-cycles N` | 100 | Publish a restart bundle every N cycles and at the end of the run. |
+| `--checkpoint-retention N` | 2 | Retain the N most recent published bundles per replica. |
+
+The molecular trajectory contains the protein or nucleic acid and its
+covalently connected atoms, including hydrogens and terminal caps. Water and
+free ions are outside this selection. The initial PDB and the molecular DCD
+use the same atom order. The writer reconstructs molecules across periodic
+boundaries using the topology bonds and fits their heavy atoms to the
+replica's original pre-integration geometry. It applies the transform to
+all selected atoms. The aligned DCD contains no periodic unit cell and is
+for visualization. The original coordinates and box remain in the full DCD
+and the native checkpoint. The fit requires non-collinear heavy atoms.
+Imaging assumes bonded neighbors occupy their nearest periodic images
+and places disconnected chains in the nearest images of their anchor atoms.
+Extended assemblies spanning the periodic cell can have ambiguous imaging.
+The fit uses the binary initial reference at full precision, alongside the
+rounded coordinates in the PDB.
+
+A bundle in `repN/checkpoints/cycle-XXXXXXXXXXXX/` contains the native
+OpenMM checkpoint, adaptive state and `manifest.json`. The default interval
+is 10 ps with 50 integration steps of 2 fs per cycle. Each bundle is
+published after the control update, by renaming a complete staging directory.
+The latest published bundle determines the restart cycle independently of
+DCD output. OpenMM native checkpoints require a compatible OpenMM version,
+system and platform. Older runs can resume from their original files when
+their native checkpoint and adaptive cycle agree. Exact continuation of random
+ENM recalculations also requires the saved NumPy generator state. Older runs
+using random recalculation lack that state and are refused.
+
+After restart or append, new frames go into numbered DCD segments. If an
+old segment has extra frames or an incomplete tail, restart publishes a
+standalone copy of its committed prefix in `repN/validated-dcd/`. It leaves
+the source file intact and reuses complete segments. The latest bundle's
+manifest lists the segment paths, first cycle, interval and valid frame count.
+pyAdMD analysis and FEL use that sequence. An export requires temporary disk
+space proportional to the committed prefix of each affected segment.
+
+For VMD, run one of these commands in the Tk Console, using the script from
+the latest published bundle for the replica:
+
+```tcl
+source rep1/checkpoints/cycle-000000000100/load-molecular.vmd.tcl
+source rep1/checkpoints/cycle-000000000100/load-full.vmd.tcl
+```
+
+Each script opens the matching topology and appends only the committed
+frames in order. The molecular loader uses the initial PDB as topology and
+removes its extra coordinate frame before loading the DCDs. The initial
+molecular reference stays the same across resumes. Analysis that requires the
+original full-system trajectory needs the full DCD to be enabled.

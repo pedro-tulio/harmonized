@@ -1,5 +1,6 @@
 """Persistent per-replica OpenMM simulation wrapper."""
 
+import os
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -23,7 +24,7 @@ class OpenMMSimulationEngine:
     specifically relied upon to damp local strain (see
     ``friction_per_ps``/``timestep_fs`` below). Up to three reporters are
     attached once and fire automatically on every call to simulation.step():
-      - DCDReporter:        1 frame per five n_steps-step cycles (only when
+      - DCDReporter:        1 frame per n_steps-step cycle (only when
                              attach_main_dcd=True; see __init__)
       - StateDataReporter:  1 energy/temperature row per cycle
       - CheckpointReporter: exact state every 10 * n_steps steps (10 cycles)
@@ -46,7 +47,7 @@ class OpenMMSimulationEngine:
                  n_steps: int = 50, attach_main_dcd: bool = True,
                  file_prefix: str = 'rep', friction_per_ps: float = 1.0,
                  timestep_fs: float = 2.0,
-                 thermostat: str = 'nose_hoover') -> None:
+                 thermostat: str = 'nose_hoover', attach_checkpoint_reporter: bool = True) -> None:
         """
         Initialize the simulation engine for a single replica.
 
@@ -144,11 +145,12 @@ class OpenMMSimulationEngine:
         # Attach persistent reporters (append=True on restart)
         log_file         = f'{file_prefix}{rep_num}.log'
         ener_decomp_file = f'{file_prefix}{rep_num}_ener_decomp.log'
+        append_log = is_restart and os.path.isfile(log_file) and os.path.getsize(log_file) > 0
         self._total_steps = 0   # updated each run_cycle call; needed for 'progress'
         if attach_main_dcd:
             dcd_file = f'{file_prefix}{rep_num}.dcd'
             self.simulation.reporters.append(
-                app.DCDReporter(dcd_file, 5 * n_steps, append=is_restart, enforcePeriodicBox=False)
+                app.DCDReporter(dcd_file, n_steps, append=is_restart, enforcePeriodicBox=False)
             )
         # Full StateDataReporter: every available scalar field written to the log file
         self.simulation.reporters.append(
@@ -163,19 +165,21 @@ class OpenMMSimulationEngine:
                 volume=True,
                 density=True,
                 speed=True,
-                append=is_restart,
+                append=append_log,
             )
         )
         # Checkpoint every 10 cycles
-        self.simulation.reporters.append(
-            app.CheckpointReporter('checkpoint.chk', 10 * n_steps)
-        )
+        if attach_checkpoint_reporter:
+            self.simulation.reporters.append(
+                app.CheckpointReporter('checkpoint.chk', 10 * n_steps)
+            )
 
         # If required, print per-term energy decomposition log
         if self._full_ener:
-            _ener_mode = 'a' if is_restart else 'w'
+            append_energy = is_restart and os.path.isfile(ener_decomp_file) and os.path.getsize(ener_decomp_file) > 0
+            _ener_mode = 'a' if append_energy else 'w'
             self._ener_decomp_fh = open(ener_decomp_file, _ener_mode)
-            if not is_restart:
+            if not append_energy:
                 self._ener_decomp_fh.write(
                     f"{'REP':>5} {'STEP':>6} {'BOND':>10} {'ANGLE':>10} {'DIHED':>10} "
                     f"{'IMPRP':>10} {'CMAP':>10} {'UBREY':>10} {'NBFIX':>10} "
@@ -421,7 +425,8 @@ class OpenMMSimulationEngine:
         Advance the simulation by n_steps.
 
         DCDReporter and StateDataReporter fire automatically.
-        CheckpointReporter fires every 10 * n_steps steps (10 cycles).
+        When attached, CheckpointReporter fires every 10 cycles. Replica runs
+        instead checkpoint at the control boundary from the runner.
         If --full_ener was set, per-term energy decomposition is written to
         rep{N}_ener_decomp.log after each cycle.
 

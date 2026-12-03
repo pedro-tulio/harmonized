@@ -16,7 +16,9 @@ from openmm import app, unit
 
 from pyadmd.console import ConsoleConfig
 from pyadmd.io.state import make_reference_universe
-from pyadmd.enm.rtb import build_blocks, project_and_diagonalize
+from pyadmd.enm.spectrum import (
+    ANGULAR_PS_TO_WAVENUMBER, MODE_NUMBERING, excitation_columns, zero_eigenvalue_tolerance,
+)
 from pyadmd.simulation.system_builder import OpenMMSystemBuilder
 
 # Ignore warnings
@@ -76,8 +78,7 @@ class ENMCalculator:
                     cutoff: Optional[float] = None,
                     spring_constant: float = 1.0,
                     max_modes: Optional[int] = None,
-                    rtb: bool = False,
-                    diversity_spectrum: bool = False) -> None:
+                    rtb: bool = False) -> None:
         """
         Setup and run ENM analysis.
 
@@ -97,24 +98,15 @@ class ENMCalculator:
                 preserves the previous hardcoded behavior (15.0 Å for Cα,
                 12.0 Å for heavy-atom models -- see ``create_system``).
             spring_constant (float, optional): ENM harmonic spring constant
-                in kcal/mol/Å², forwarded to ``create_system``. Defaults to
+                in kJ/mol/nm², forwarded to ``create_system``. Defaults to
                 ``1.0``, identical to the previous hardcoded value.
             max_modes (int, optional): Number of non-rigid-body vibrational
                 modes to compute, forwarded to ``compute_normal_modes`` as
                 ``n_modes``. Defaults to ``None``, which preserves the
                 previous behavior (``compute_normal_modes``'s own default
                 of 50 modes).
-            rtb (bool, optional): If True, diagonalize via the RTB
-                (Rotations-Translations of Blocks) reduction instead of
-                direct diagonalization of the full mass-weighted Hessian
-                (see ``pyadmd.enm.rtb``). Blocks are fixed at one residue
-                each. For the HEAVY model, and for nucleic acid residues
-                under the Cα model (represented as a 3-atom P/C1'/C2 SBP
-                block -- see ``_create_ca_system``), this gives a genuine
-                dimensionality reduction (up to 6 DOF per block). Output
-                shape/convention is identical to the non-RTB path, so
-                every downstream consumer is unaffected. Defaults to
-                ``False``.
+            rtb (bool, optional): Rejected because projected RTB modes do not
+                carry exact physical labels of the full Hessian.
         """
         # Create output folder
         output_folder = f"{input_dir}/{base_name}_enm"
@@ -125,9 +117,7 @@ class ENMCalculator:
         prefix = "ca" if nm_type.lower() == 'ca' else "heavy"
 
         if rtb:
-            print(f"{self.console.PGM_NAM}RTB (Rotations-Translations of Blocks) "
-                  f"reduction {self.console.EXT}enabled{self.console.STD} "
-                  "(1 residue per block).")
+            raise ValueError("RTB cannot provide exact physical labels of the full Hessian")
 
         # Build a reference Universe and write a temporary PDB for ENM input.
         # "protein or nucleic" so protein-nucleic complexes are not silently
@@ -158,76 +148,23 @@ class ENMCalculator:
             system
         )
 
-        # Compute Normal Modes (direct diagonalization, or RTB-reduced)
-        if rtb:
-            positions_nm = np.array(
-                [[p.x, p.y, p.z] for p in positions.value_in_unit(unit.nanometer)],
-                dtype=np.float64
-            )
-            n_particles = system.getNumParticles()
-            rtb_masses = np.array(
-                [system.getParticleMass(i).value_in_unit(unit.dalton)
-                 for i in range(n_particles)]
-            )
-            rtb_masses[rtb_masses == 0] = 1.0   # match mass_weight_hessian's convention
-
-            blocks = build_blocks(topology)
-            frequencies, enm, eigenvalues = project_and_diagonalize(
-                mw_hessian, positions_nm, rtb_masses, blocks,
-                diagonalize_fn=self.compute_normal_modes,
-                n_modes=max_modes, use_gpu=True, console=self.console,
-            )
-        else:
-            frequencies, enm, eigenvalues = self.compute_normal_modes(
-                mw_hessian,
-                n_modes=max_modes,
-                use_gpu=True
-            )
-
-        if diversity_spectrum:
-            # Preserve the actual archive's mode-file convention: label n selects
-            # column n, not n-1. Do not silently relabel historical simulations.
-            columns = np.asarray(nm_parsed, dtype=int)
-            if np.any(columns < 7) or np.any(columns >= enm.shape[1]):
-                raise ValueError("diversification reservoir exceeds the computed internal spectrum")
-            E = enm[:, columns]
-            K = E.T @ (mw_hessian @ E)
-            original = app.PDBFile(pdb_file)
-            # Preserve original indices even when a residue lacks CA or a
-            # bead. Reduced-topology residue.index need not equal input index.
-            atoms = list(original.topology.atoms())
-            if prefix == 'heavy':
-                atom_input_indices = np.array([a.index for a in atoms
-                                               if a.element != app.element.hydrogen])
-            else:
-                atom_input_indices = np.array([
-                    a.index for a in atoms
-                    if (a.name in ('P', "C1'", 'C2')
-                        if a.residue.name.upper() in OpenMMSystemBuilder.NUCLEIC_RESIDUES
-                        else a.name == 'CA')])
-            if len(atom_input_indices) != system.getNumParticles():
-                raise ValueError("ENM representative atom mapping mismatch")
-            np.savez(f"{output_prefix}_{prefix}_diversity_spectrum.npz",
-                     schema=np.array(1), mode_numbers=columns, column_indices=columns,
-                     modes=E.T.reshape(len(columns), system.getNumParticles(), 3),
-                     stiffness=(K + K.T) / 2, atom_input_indices=atom_input_indices,
-                     enm_masses=np.array([system.getParticleMass(i).value_in_unit(unit.dalton)
-                                          for i in range(system.getNumParticles())]))
-            # The optional path consumes float64 spectral data directly. It
-            # needs no rounded XYZ vectors or per-mode visualization movies.
-            return
+        frequencies, enm, eigenvalues = self.compute_normal_modes(
+            mw_hessian, n_modes=max_modes, use_gpu=True,
+            minimum_columns=max(nm_parsed),
+        )
+        excitation_columns(nm_parsed, eigenvalues)
 
         # Write modes vectors and trajectories
         print(f"{self.console.PGM_NAM}Writing vectors and trajectories for modes {self.console.EXT}{str(nm_parsed)[1:-1]}{self.console.STD}...")
         mode_vectors_prefix = f"{output_prefix}_{prefix}"
 
-        for mode_idx in nm_parsed:
+        for mode_number in nm_parsed:
             self.write_nm_vectors(
                 enm,
                 frequencies,
                 system,
                 topology,
-                mode_idx,
+                mode_number,
                 pdb_file,
                 mode_vectors_prefix,
                 model_type=nm_type
@@ -238,7 +175,7 @@ class ENMCalculator:
                 frequencies,
                 system,
                 topology,
-                mode_idx,
+                mode_number,
                 positions,
                 mode_vectors_prefix,
                 model_type=nm_type
@@ -246,6 +183,9 @@ class ENMCalculator:
 
         np.save(f"{output_prefix}_{prefix}_frequencies.npy", frequencies)
         np.save(f"{output_prefix}_{prefix}_modes.npy", enm)
+        np.save(f"{output_prefix}_{prefix}_eigenvalues.npy", eigenvalues)
+        with open(f"{output_prefix}_{prefix}_mode_numbering.txt", "w") as stream:
+            stream.write(MODE_NUMBERING + "\n")
         print(f"{self.console.PGM_NAM}Results saved to {self.console.EXT}{output_prefix}_{prefix}_*.npy{self.console.STD} files.")
 
     def create_system(self, pdb_file: str, model_type: str = 'ca',
@@ -266,18 +206,19 @@ class ENMCalculator:
                             The default is not composition-aware (same value regardless of whether
                             nucleic acids are present); override explicitly for protein-nucleic
                             complexes if the default network connectivity is insufficient.
-            spring_constant (float): Spring constant for the ENM bonds in kcal/mol/Å²
+            spring_constant (float): Spring constant for the ENM bonds in kJ/mol/nm²
             output_prefix (str): Prefix for output files
             selection (str, optional): MDAnalysis atom selection string
                 applied to ``pdb_file`` before the ENM is built, so that
                 non-protein atoms (water, lipids, ions, etc.) present in
                 the input structure are excluded from the Hessian.
-                Defaults to ``"protein"``. Pass ``None`` to disable
+                Defaults to protein and nucleic acid. Pass ``None`` to disable
                 filtering and use every atom in ``pdb_file`` as-is.
 
         Returns:
             system (openmm.System): The created OpenMM system
-            topology (openmm.app.Topology): The topology of the system
+            topology (openmm.app.Topology): Reduced topology with enm_input_indices
+                mapping each representative to its original input atom row.
             positions (openmm.unit.Quantity): The positions of particles in the system
 
         Raises:
@@ -288,17 +229,28 @@ class ENMCalculator:
         if cutoff is None:
             cutoff = 15.0 if model_type == 'ca' else 12.0
 
+        if not np.isfinite(cutoff) or cutoff <= 0:
+            raise ValueError("ENM cutoff must be finite and positive")
+        indices = None
         if selection:
-            pdb_file = self._apply_selection(pdb_file, selection, output_prefix)
+            pdb_file, indices, input_size = self._apply_selection(
+                pdb_file, selection, output_prefix)
 
         if model_type == 'ca':
-            return self._create_ca_system(pdb_file, cutoff, spring_constant, output_prefix)
+            result = self._create_ca_system(pdb_file, cutoff, spring_constant, output_prefix)
         elif model_type == 'heavy':
-            return self._create_heavy_system(pdb_file, cutoff, spring_constant, output_prefix)
+            result = self._create_heavy_system(pdb_file, cutoff, spring_constant, output_prefix)
         else:
             raise ValueError(f"Unknown model type: {self.console.ERR}{model_type}{self.console.STD}")
+        topology = result[1]
+        if indices is not None:
+            if topology.enm_input_size != len(indices):
+                raise ValueError("Ambiguous atom mapping: PDB parsing changed the selected atom count")
+            topology.enm_input_indices = indices[topology.enm_input_indices]
+            topology.enm_input_size = input_size
+        return result
 
-    def _apply_selection(self, pdb_file: str, selection: str, output_prefix: str) -> str:
+    def _apply_selection(self, pdb_file: str, selection: str, output_prefix: str) -> Tuple[str, np.ndarray, int]:
         """
         Filter ``pdb_file`` down to ``selection`` (MDAnalysis selection
         language) and write the result to a new PDB file.
@@ -311,7 +263,7 @@ class ENMCalculator:
                 (``{output_prefix}_selected.pdb``).
 
         Returns:
-            str: Path to the filtered PDB file.
+            tuple: Filtered PDB path, original atom indices and input atom count.
 
         Raises:
             ValueError: If the selection matches zero atoms.
@@ -331,7 +283,7 @@ class ENMCalculator:
               f"{self.console.STD}' matched {self.console.EXT}{sel.n_atoms}"
               f"{self.console.STD} atoms (of {self.console.EXT}{u.atoms.n_atoms}"
               f"{self.console.STD} total).")
-        return filtered_pdb
+        return filtered_pdb, sel.ix.copy(), u.atoms.n_atoms
 
     def _create_ca_system(self, pdb_file: str, cutoff: float,
                           spring_constant: float,
@@ -371,7 +323,7 @@ class ENMCalculator:
         Args:
             pdb_file (str): Path to the input PDB file.
             cutoff (float): Maximum inter-bead distance in Å for ENM bond formation.
-            spring_constant (float): Harmonic spring constant in kcal mol-1 Å-2.
+            spring_constant (float): Harmonic spring constant in kJ/mol/nm².
             output_prefix (str): Prefix used when writing the reduced PDB output file.
 
         Returns:
@@ -412,7 +364,14 @@ class ENMCalculator:
             positions_list.append([pos.x, pos.y, pos.z])
 
         if not bead_info:
-            print(f"{self.console.PGM_ERR}No representative beads (Cα / P / C1' / C2) found in the structure.")
+            raise ValueError("No ENM representative atoms (Cα / P / C1' / C2) found")
+
+        residues_with_beads = {residue for _, residue, _, _ in bead_info}
+        for residue in pdb.topology.residues():
+            if (residue.name.upper() not in OpenMMSystemBuilder.NUCLEIC_RESIDUES
+                    and residue not in residues_with_beads):
+                print(f"{self.console.PGM_WRN}ENM residue {residue} on chain {residue.chain.id} "
+                      "has no CA; no representative enters the network.")
 
         # Terminal/missing-bead diagnostics: compare, per nucleic residue,
         # which beads were actually collected against the full expected set.
@@ -444,6 +403,8 @@ class ENMCalculator:
 
         # Create a simplified topology with only the representative beads
         new_topology = app.Topology()
+        new_topology.enm_input_indices = np.array([row[0] for row in bead_info], dtype=int)
+        new_topology.enm_input_size = pdb.topology.getNumAtoms()
         new_chain = new_topology.addChain()
         residue_map = {}
 
@@ -486,7 +447,7 @@ class ENMCalculator:
 
         system.addForce(enm_force)
         print(f"{self.console.PGM_NAM}Added {self.console.EXT}{len(bonds)}{self.console.STD} ENM bonds with cutoff={self.console.EXT}{cutoff}{self.console.STD} Å, "
-              f"min_distance={self.console.EXT}{min_distance_nm}{self.console.STD} Å, k={self.console.EXT}{spring_constant}{self.console.STD} kcal/mol/Å².")
+              f"min_distance={self.console.EXT}{min_distance_nm * 10:g}{self.console.STD} Å, k={self.console.EXT}{spring_constant}{self.console.STD} kJ/mol/nm².")
         system.addForce(mm.CMMotionRemover())
 
         # Save the reduced structure
@@ -513,7 +474,7 @@ class ENMCalculator:
         Args:
             pdb_file (str): Path to the input PDB file.
             cutoff (float): Maximum inter-atom distance in Å for ENM bond formation.
-            spring_constant (float): Harmonic spring constant in kcal mol-1 Å-2.
+            spring_constant (float): Harmonic spring constant in kJ/mol/nm².
             output_prefix (str): Prefix used when writing the heavy-atom PDB output file.
 
         Returns:
@@ -530,19 +491,23 @@ class ENMCalculator:
         heavy_atoms = []
         positions_list = []
         for atom in pdb.topology.atoms():
+            if atom.element is None:
+                raise ValueError(f"Unknown element for ENM atom {atom}")
             if atom.element != app.element.hydrogen:
                 pos = pdb.positions[atom.index]
                 heavy_atoms.append((atom.index, atom.residue, atom.name, atom.element))
                 positions_list.append([pos.x, pos.y, pos.z])
 
         if not heavy_atoms:
-            print(f"{self.console.PGM_ERR}No heavy atoms found in the structure.")
+            raise ValueError("No heavy atoms found in the structure")
 
         n_atoms = len(heavy_atoms)
         print(f"{self.console.PGM_NAM}Selected {self.console.EXT}{n_atoms}{self.console.STD} heavy atoms.")
 
         # Create new topology with only heavy atoms
         new_topology = app.Topology()
+        new_topology.enm_input_indices = np.array([row[0] for row in heavy_atoms], dtype=int)
+        new_topology.enm_input_size = pdb.topology.getNumAtoms()
         new_chain = new_topology.addChain()
         residue_map = {}
 
@@ -585,7 +550,7 @@ class ENMCalculator:
 
         system.addForce(enm_force)
         print(f"{self.console.PGM_NAM}Added {self.console.EXT}{len(bonds)}{self.console.STD} ENM bonds with cutoff={self.console.EXT}{cutoff}{self.console.STD} Å, "
-              f"min_distance={self.console.EXT}{min_distance_nm}{self.console.STD} Å, k={self.console.EXT}{spring_constant}{self.console.STD} kcal/mol/Å².")
+              f"min_distance={self.console.EXT}{min_distance_nm * 10:g}{self.console.STD} Å, k={self.console.EXT}{spring_constant}{self.console.STD} kJ/mol/nm².")
         system.addForce(mm.CMMotionRemover())
 
         # Save heavy atom structure
@@ -646,7 +611,7 @@ class ENMCalculator:
 
         # Apply a small Tikhonov regularisation (λI, λ = 1e-8) to the diagonal to prevent
         # exact singularity; the true zero eigenvalues (rigid-body modes) remain near-zero
-        # and are filtered out during diagonalisation
+        # and are retained in the ordered spectrum but excluded from excitation
         reg = diags([1e-8] * n_dof, 0, format='csr')
         hessian = hessian + reg
 
@@ -670,7 +635,7 @@ class ENMCalculator:
         Args:
             pos_array (ndarray): Particle positions (N×3), float64, in nm.
             bonds (ndarray): Bond table with columns [i, j, r0], float64.
-            k_val (float): Spring constant in kcal/mol/Å².
+            k_val (float): Spring constant in kJ/mol/nm².
             n_particles (int): Number of particles.
 
         Returns:
@@ -811,16 +776,10 @@ class ENMCalculator:
             # Free the CPU copy immediately to reduce peak memory footprint
             del hessian
 
+            eigenvalues, eigenvectors = cp.linalg.eigh(hessian_gpu, UPLO='L')
             if n_modes is not None:
-                # Include 6 extra modes to account for rigid-body modes that will be discarded;
-                # subset_by_index requests only the k lowest eigenvalue/eigenvector pairs
-                n_modes = min(n_modes + 6, hessian_gpu.shape[0])
-                eigenvalues, eigenvectors = cp.linalg.eigh(
-                    hessian_gpu, UPLO='L', subset_by_index=[0, n_modes - 1]
-                )
-            else:
-                # Full diagonalisation — only feasible for small systems (n_dof < 5000)
-                eigenvalues, eigenvectors = cp.linalg.eigh(hessian_gpu, UPLO='L')
+                eigenvalues = eigenvalues[:n_modes]
+                eigenvectors = eigenvectors[:, :n_modes]
 
             # Free GPU memory before transferring results to avoid holding two copies simultaneously
             del hessian_gpu
@@ -835,90 +794,53 @@ class ENMCalculator:
         return eigenvalues_cpu, eigenvectors_cpu
 
     def compute_normal_modes(self, hessian: Union[np.ndarray, coo_array],
-                             n_modes: Optional[int] = None,
-                             use_gpu: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        Compute normal modes by partially diagonalizing the mass-weighted Hessian.
+                             n_modes: Optional[int] = None, use_gpu: bool = False,
+                             *, minimum_columns: int = 0
+                             ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return aligned frequencies, eigenvectors and eigenvalues in spectral order.
 
-        For sparse input, uses the ARPACK shift-invert solver (eigsh with sigma=1e-6)
-        to compute only the requested lowest-frequency modes. For dense input with
-        n_dof < 5000 and GPU available, uses GPU acceleration; otherwise uses CPU-based
-        scipy.linalg.eigh for partial eigendecomposition.
-
-        Args:
-            hessian (Union[ndarray, scipy.sparse.coo_array]): Mass-weighted Hessian matrix,
-                shape (3N, 3N). Can be dense numpy array or sparse COO/CSR format.
-            n_modes (int, optional): Number of non-rigid-body vibrational modes to compute.
-                Defaults to 50 if not specified. Automatically increased by 6 to account
-                for discarded rigid-body modes.
-            use_gpu (bool, optional): Attempt GPU acceleration for small dense systems
-                (n_dof < 5000). Falls back to CPU if GPU unavailable. Default: False.
-
-        Returns:
-            frequencies (ndarray): Non-zero vibrational frequencies in internal units,
-                sorted in ascending order. Shape: (k,) where k <= n_modes.
-            modes (ndarray): Normal mode eigenvectors, shape (3N, k), where column i
-                corresponds to the i-th frequency.
-            eigenvalues (ndarray): Raw eigenvalues from the diagonalization solver before
-                filtering rigid-body modes. Shape: (k,).
-
-        Raises:
-            ValueError: If the Hessian is singular or contains no valid modes.
-
-        Note:
-            Rigid-body modes (eigenvalues < 1e-10 × max_eigenvalue) are automatically
-            filtered out during eigenvalue sorting.
+        The default budget is 50 internal modes plus six global columns.
+        A partial solve returns the lowest algebraic prefix, including null
+        and unstable eigenvalues. minimum_columns can extend that prefix to
+        cover the largest requested physical label.
         """
         n_dof = hessian.shape[0]
-        # Request n_modes + 6 eigenvalues to guarantee that, after discarding the 6 rigid-body
-        # modes (near-zero eigenvalues), at least n_modes vibrational modes remain
-        n_request = min((n_modes or 50) + 6, n_dof - 1)
-
+        if minimum_columns > n_dof:
+            raise ValueError(
+                f"Physical mode {minimum_columns} exceeds the Hessian dimension {n_dof}"
+            )
+        n_request = min(max((n_modes or 50) + 6, minimum_columns), n_dof)
         t0 = time.time()
 
-        if issparse(hessian):
-            # Shift-invert ARPACK: transforming the problem to (H - σI)-1 maps the smallest
-            # eigenvalues of H to the largest of the shifted operator, making convergence fast.
-            # σ = 1e-6 sits just above zero to avoid the exact null space of rigid-body modes
+        if issparse(hessian) and n_request < n_dof:
             print(f"{self.console.PGM_NAM}Diagonalizing sparse mass-weighted Hessian...")
-            eigenvalues, eigenvectors = eigsh(hessian, k=n_request, which='LM', sigma=1e-6)
-
+            eigenvalues, eigenvectors = eigsh(hessian.tocsr(), k=n_request, which="SA")
         else:
+            dense = hessian.toarray() if issparse(hessian) else hessian
             if use_gpu and n_dof < 5000:
                 try:
-                    print(f"{self.console.PGM_NAM}Diagonalizing dense Hessian using GPU...")
-                    eigenvalues, eigenvectors = self.gpu_diagonalization(hessian, n_modes)
-                except Exception as e:
-                    print(f"{self.console.PGM_WRN}GPU diagonalization failed: {self.console.WRN}{e}{self.console.STD}. Falling back to CPU.")
+                    eigenvalues, eigenvectors = self.gpu_diagonalization(dense, n_request)
+                except Exception as exc:
+                    print(f"{self.console.PGM_WRN}GPU diagonalization failed: {exc}. Falling back to CPU.")
                     use_gpu = False
-
             if not use_gpu or n_dof >= 5000:
-                # subset_by_index restricts LAPACK to the lowest n_request eigenpairs,
-                # avoiding the O(N³) cost of a full diagonalisation
-                print(f"{self.console.PGM_NAM}Diagonalizing dense Hessian using CPU...")
                 eigenvalues, eigenvectors = eigh(
-                    hessian,
-                    subset_by_index=[0, n_request - 1],
-                    driver='evr',
-                    overwrite_a=True,
-                    check_finite=False
+                    dense, subset_by_index=[0, n_request - 1], driver="evr"
                 )
 
-        print(f"{self.console.PGM_NAM}Diagonalization completed in {self.console.EXT}{time.time() - t0 :.2f}{self.console.STD} seconds.")
-
-        # Identify and discard rigid-body modes: eigenvalues below a relative threshold
-        # (1e-10 × max eigenvalue) are treated as numerically zero
-        abs_evals = np.abs(eigenvalues)
-        threshold = max(np.max(abs_evals) * 1e-10, 1e-10)
-        valid_idx = abs_evals > threshold
-
-        # Frequencies are the square root of the eigenvalues of the mass-weighted Hessian
-        frequencies = np.sqrt(np.abs(eigenvalues[valid_idx]))
-        valid_modes = eigenvectors[:, valid_idx]
-
-        # Sort modes from lowest to highest frequency
-        sort_idx = np.argsort(frequencies)
-        return frequencies[sort_idx], valid_modes[:, sort_idx], eigenvalues
+        order = np.argsort(eigenvalues, kind="stable")
+        eigenvalues = eigenvalues[order]
+        modes = eigenvectors[:, order]
+        tolerance = zero_eigenvalue_tolerance(eigenvalues)
+        frequencies = np.sqrt(np.maximum(eigenvalues, 0.0))
+        null_count = np.count_nonzero(np.abs(eigenvalues) <= tolerance)
+        if null_count > 6:
+            print(f"{self.console.PGM_WRN}ENM has at least {null_count} near-zero modes; "
+                  "the network may be disconnected or insufficiently constrained.")
+        frequencies[np.abs(eigenvalues) <= tolerance] = 0.0
+        frequencies[eigenvalues < -tolerance] = np.nan
+        print(f"{self.console.PGM_NAM}Diagonalization completed in {time.time() - t0:.2f} seconds.")
+        return frequencies, modes, eigenvalues
 
     def convert_hetatm_to_atom(self, pdb_file: str) -> None:
         """
@@ -945,55 +867,36 @@ class ENMCalculator:
                 Shape: (M,), in internal angular frequency units.
             system (openmm.System): OpenMM system containing particle information.
             topology (openmm.app.Topology): Topology of the reduced ENM structure.
-            nm (int): Mode index (0-based) to write to file.
+            nm (int): Physical mode number (1-based) to write to file.
             pdb_file (str): Path to the original full PDB file (used for atom mapping).
             output_prefix (str): Directory and filename prefix for output file.
                 File will be named {output_prefix}_mode_{nm}.xyz
-            model_type (str, optional): ENM model type ('ca' for the mixed
-                Cα/SBP model or 'heavy' for heavy-atom). No longer used for
-                atom mapping (the lookup is now always keyed on the reduced
-                topology's own atom name, which already disambiguates
-                protein Cα vs. nucleic P/C1'/C2 beads -- see
-                ``enm_to_original_map`` below); kept for call-site/signature
-                compatibility. Default: 'ca'.
+            model_type (str, optional): Retained for call-site compatibility.
+                The reduced topology carries the original input atom indices.
 
         Returns:
             None
 
         Note:
             Output frequency is converted from internal units to cm-1 using a factor
-            of 108.58. The method performs O(1) atom mapping using a residue-name
-            dictionary lookup for efficiency.
+            of 1 / (2π c), with c in cm/ps. The index map comes from the original
+            PDB atom rows.
         """
         # Read the original PDB file to get complete atom information
         pdb = app.PDBFile(pdb_file)
         n_original_atoms = pdb.topology.getNumAtoms()
 
-        # Build element list and (residue.index, atom.name) -> orig_idx lookup in one pass
-        elements = []
-        orig_lookup = {}
-        for orig_idx, atom in enumerate(pdb.topology.atoms()):
-            elements.append(atom.element.symbol)
-            key = (atom.residue.index, atom.name)
-            orig_lookup[key] = orig_idx
-
+        elements = [atom.element.symbol for atom in pdb.topology.atoms()]
         n_particles = system.getNumParticles()
-
-        # Map ENM atoms to original indices via O(1) lookup. Always keyed by
-        # the reduced topology's own atom name: a pure-protein Cα-model
-        # residue still has exactly one atom named 'CA' (identical lookup
-        # result to before), while a nucleic SBP-model residue now carries
-        # up to three distinctly-named beads ('P', "C1'", 'C2') that must
-        # each resolve to their own original atom. The previous
-        # model_type-conditional special-case assumed a single 'CA' name
-        # per residue regardless of atom.name, which no longer holds.
-        enm_to_original_map = []
-        for atom in topology.atoms():
-            key = (atom.residue.index, atom.name)
-            enm_to_original_map.append(orig_lookup[key])
+        enm_to_original_map = np.asarray(topology.enm_input_indices)
+        if (topology.enm_input_size != n_original_atoms
+                or enm_to_original_map.shape != (n_particles,)
+                or len(np.unique(enm_to_original_map)) != n_particles
+                or np.any((enm_to_original_map < 0) | (enm_to_original_map >= n_original_atoms))):
+            raise ValueError("Invalid original atom indices for ENM mode export")
 
         # Write each mode to a separate XYZ file
-        freq = frequencies[nm] * 108.58  # Convert to cm-1
+        freq = frequencies[nm - 1] * ANGULAR_PS_TO_WAVENUMBER  # Convert to cm-1
         output_file = f"{output_prefix}_mode_{nm}.xyz"
 
         with open(output_file, 'w') as f:
@@ -1002,7 +905,7 @@ class ENMCalculator:
             f.write(f"Normal Mode {nm}, Frequency: {freq:.2f} cm-1\n")
 
             # Extract and reshape the mode vector for ENM atoms
-            mode_vector = modes[:, nm].reshape(n_particles, 3)
+            mode_vector = modes[:, nm - 1].reshape(n_particles, 3)
 
             # Create full vector and map ENM mode vectors via advanced indexing
             full_vector = np.zeros((n_original_atoms, 3))
@@ -1028,14 +931,14 @@ class ENMCalculator:
 
         Args:
             modes (ndarray, shape (3N, M), float64): Normal mode eigenvectors;
-                column i contains the eigenvector for mode i (0-based indexing).
+                column i contains the eigenvector for physical mode i + 1.
             frequencies (ndarray, shape (M,), float64): Vibrational frequencies in
                 internal angular units. Used for logging only (converted to cm-1).
             system (openmm.System): OpenMM system containing particle masses.
                 Used for mass-weighting the mode displacement vector.
             topology (openmm.app.Topology): Topology of the ENM-reduced structure,
                 used for writing PDB records in output trajectory.
-            nm (int): Mode index (0-based) to visualize as a trajectory.
+            nm (int): Physical mode number (1-based) to visualize as a trajectory.
             positions (openmm.unit.Quantity): Equilibrium atomic positions, any OpenMM
                 length unit. Automatically converted to nm for internal computation.
             output_prefix (str): Directory and filename prefix for output file.
@@ -1065,7 +968,7 @@ class ENMCalculator:
         masses = np.array([system.getParticleMass(i).value_in_unit(unit.dalton) for i in range(n_particles)])
         masses[masses == 0] = 1.0
         inv_sqrt_m = np.repeat(1 / np.sqrt(masses), 3)
-        u = modes[:, nm] * inv_sqrt_m
+        u = modes[:, nm - 1] * inv_sqrt_m
 
         rms = np.linalg.norm(u) / np.sqrt(n_particles)
 
